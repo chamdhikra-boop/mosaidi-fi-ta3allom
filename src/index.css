@@ -1,0 +1,112 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: "Cairo", system-ui, -apple-system, sans-serif;
+    --font-body: "Tajawal", "Cairo", system-ui, -apple-system, sans-serif;
+    --font-french: "Nunito", "Cairo", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  }
+
+  html {
+    font-family: var(--font-body);
+    scroll-behavior: smooth;
+    color-scheme: light;
+  }
+
+  body {
+    line-height: 1.65;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button, input, select, textarea {
+    font-family: inherit;
+  }
+
+  .font-french {
+    font-family: var(--font-french);
+  }
+
+  .font-mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ltr-inline {
+    direction: ltr;
+    unicode-bidi: isolate;
+    display: inline;
+    font-family: var(--font-french);
+  }
+}
+
+/* 5-color pastel signature bar (Sky, Lavender, Pink, Calm Yellow, Mint) */
+.pastel-ribbon {
+  background: linear-gradient(
+    270deg,
+    #7dd3fc 0%,
+    #c4b5fd 26%,
+    #f9a8d4 52%,
+    #fde68a 76%,
+    #6ee7b7 100%
+  );
+}
+
+/* Soft, kid-friendly light pastel background & surface utilities */
+.bg-app-canvas {
+  background-color: #f6faff;
+  background-image:
+    radial-gradient(circle at 6% 8%, rgba(167, 139, 250, 0.14) 0%, transparent 34%),
+    radial-gradient(circle at 94% 10%, rgba(56, 189, 248, 0.16) 0%, transparent 36%),
+    radial-gradient(circle at 88% 76%, rgba(110, 231, 183, 0.13) 0%, transparent 34%),
+    radial-gradient(circle at 10% 84%, rgba(249, 168, 212, 0.12) 0%, transparent 32%),
+    radial-gradient(circle at 50% 42%, rgba(253, 224, 71, 0.08) 0%, transparent 48%);
+  background-attachment: fixed;
+}
+
+.bg-chat-dots {
+  background-color: #fcfdff;
+  background-image: radial-gradient(rgba(139, 92, 246, 0.1) 1.35px, transparent 1.35px);
+  background-size: 22px 22px;
+}
+
+.card-playful {
+  box-shadow:
+    0 12px 32px -14px rgba(56, 189, 248, 0.2),
+    0 4px 14px -4px rgba(167, 139, 250, 0.12),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.85);
+}
+
+.btn-press {
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-press:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.btn-press:active:not(:disabled) {
+  transform: translateY(0) scale(0.98);
+}
+
+.btn-press:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

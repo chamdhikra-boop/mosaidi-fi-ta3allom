@@ -1,0 +1,6 @@
+{
+  "name": "مساعدي في التعلم — اللغة الفرنسية",
+  "description": "مساعد تعليمي ذكي لتلاميذ السنة الرابعة ابتدائي (9–10 سنوات) لفهم دروس اللغة الفرنسية وحل أنشطتها خطوة بخطوة مع النطق الصوتي.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

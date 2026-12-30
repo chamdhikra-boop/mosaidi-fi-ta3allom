@@ -186,6 +186,691 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+// ---------------------------------------------------------------------------
+// Shared Server-Side Book Library (/api/books)
+// Merges bundled books committed in public/books/ (shipped inside dist/books/
+// on every publish) with runtime-uploaded books persisted in data/books/.
+// Supports chunked uploads (<= 4 MB per chunk) so large PDFs (e.g., 40–150 MB)
+// bypass reverse-proxy request size limits cleanly.
+// ---------------------------------------------------------------------------
+const BOOKS_DATA_DIR = path.resolve(__dirname, 'data', 'books');
+const BOOKS_INDEX_PATH = path.join(BOOKS_DATA_DIR, 'books.json');
+const BOOKS_DELETED_PATH = path.join(BOOKS_DATA_DIR, 'deleted.json');
+const BOOKS_UPLOADS_DIR = path.join(BOOKS_DATA_DIR, '.uploads');
+const PUBLIC_BOOKS_DIR = path.resolve(__dirname, 'public', 'books');
+const DIST_BOOKS_DIR = path.resolve(__dirname, 'dist', 'books');
+const MAX_BOOK_PDF_BYTES = 200 * 1024 * 1024; // 200 MB max per PDF textbook
+const MAX_CHUNK_BYTES = 10 * 1024 * 1024; // 10 MB safety cap per chunk
+const MAX_CHUNK_COUNT = 200;
+const VALID_BOOK_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+const VALID_UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,80}$/;
+
+interface ServerBookMeta {
+  id: string;
+  subject: string;
+  bookType: 'livre' | 'cahier';
+  name: string;
+  fileName: string;
+  pageCount: number;
+  fileSize: number;
+  units?: Array<{ id: string; number: string; title: string; pageNumber: number; isManual?: boolean }>;
+  lessons?: Array<{
+    id: string;
+    number: string;
+    title: string;
+    pageNumber: number;
+    summary?: string;
+    unitId?: string;
+    unitNumber?: string;
+  }>;
+  addedAt: number;
+}
+
+interface ChunkUploadSession {
+  uploadId: string;
+  bookId: string;
+  subject: string;
+  bookType: 'livre' | 'cahier';
+  name: string;
+  fileName: string;
+  pageCount: number;
+  totalSize: number;
+  totalChunks: number;
+  addedAt: number;
+  replaceExisting?: boolean;
+  clearStructure?: boolean;
+  createdAt: number;
+}
+
+function ensureBooksDir(): void {
+  fs.mkdirSync(BOOKS_DATA_DIR, { recursive: true });
+}
+
+function resolvePdfInDir(dir: string, id: string): string | null {
+  if (!VALID_BOOK_ID_RE.test(id)) return null;
+  const resolved = path.resolve(dir, `${id}.pdf`);
+  if (!resolved.startsWith(dir + path.sep)) return null;
+  return resolved;
+}
+
+function resolveBookPdfPath(id: string): string | null {
+  return resolvePdfInDir(BOOKS_DATA_DIR, id);
+}
+
+function resolveAnyBookPdfPath(id: string): string | null {
+  if (!VALID_BOOK_ID_RE.test(id)) return null;
+  for (const dir of [BOOKS_DATA_DIR, PUBLIC_BOOKS_DIR, DIST_BOOKS_DIR]) {
+    const candidate = resolvePdfInDir(dir, id);
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function resolveUploadDir(uploadId: string): string | null {
+  if (!VALID_UPLOAD_ID_RE.test(uploadId)) return null;
+  const resolved = path.resolve(BOOKS_UPLOADS_DIR, uploadId);
+  if (!resolved.startsWith(BOOKS_UPLOADS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function parseBookMetaArray(rawJson: string): ServerBookMeta[] {
+  const parsed = JSON.parse(rawJson);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (b): b is ServerBookMeta =>
+      b &&
+      typeof b.id === 'string' &&
+      VALID_BOOK_ID_RE.test(b.id) &&
+      typeof b.name === 'string',
+  );
+}
+
+function readBooksIndex(): ServerBookMeta[] {
+  try {
+    ensureBooksDir();
+    if (!fs.existsSync(BOOKS_INDEX_PATH)) return [];
+    return parseBookMetaArray(fs.readFileSync(BOOKS_INDEX_PATH, 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+function readBundledBooksIndex(): ServerBookMeta[] {
+  for (const dir of [PUBLIC_BOOKS_DIR, DIST_BOOKS_DIR]) {
+    try {
+      const manifestPath = path.join(dir, 'manifest.json');
+      if (fs.existsSync(manifestPath)) {
+        return parseBookMetaArray(fs.readFileSync(manifestPath, 'utf8'));
+      }
+    } catch {
+      // Try next manifest path
+    }
+  }
+  return [];
+}
+
+function readDeletedBookIds(): Set<string> {
+  try {
+    if (!fs.existsSync(BOOKS_DELETED_PATH)) return new Set();
+    const parsed = JSON.parse(fs.readFileSync(BOOKS_DELETED_PATH, 'utf8'));
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((id): id is string => typeof id === 'string' && VALID_BOOK_ID_RE.test(id)));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeDeletedBookIds(ids: Set<string>): void {
+  ensureBooksDir();
+  const tmpPath = `${BOOKS_DELETED_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(Array.from(ids), null, 2), 'utf8');
+  fs.renameSync(tmpPath, BOOKS_DELETED_PATH);
+}
+
+function writeBooksIndex(books: ServerBookMeta[]): void {
+  ensureBooksDir();
+  const tmpPath = `${BOOKS_INDEX_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(books, null, 2), 'utf8');
+  fs.renameSync(tmpPath, BOOKS_INDEX_PATH);
+}
+
+function readMergedBooks(): ServerBookMeta[] {
+  const deletedIds = readDeletedBookIds();
+  const bundled = readBundledBooksIndex();
+  const runtime = readBooksIndex();
+  const merged = new Map<string, ServerBookMeta>();
+
+  for (const book of bundled) {
+    if (deletedIds.has(book.id)) continue;
+    if (!resolveAnyBookPdfPath(book.id)) continue;
+    merged.set(book.id, book);
+  }
+
+  for (const book of runtime) {
+    if (!resolveAnyBookPdfPath(book.id)) continue;
+    const prev = merged.get(book.id);
+    if (!prev) {
+      merged.set(book.id, book);
+    } else {
+      merged.set(book.id, {
+        ...prev,
+        ...book,
+        units: Array.isArray(book.units) && book.units.length > 0 ? book.units : prev.units,
+        lessons: Array.isArray(book.lessons) && book.lessons.length > 0 ? book.lessons : prev.lessons,
+      });
+    }
+  }
+
+  return Array.from(merged.values()).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+}
+
+function safeDecodeHeader(val: unknown, fallback = ''): string {
+  if (typeof val !== 'string' || !val) return fallback;
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function isPdfBuffer(buf: Buffer): boolean {
+  if (buf.length < 5) return false;
+  // Allow optional leading whitespace/BOM before %PDF-
+  const head = buf.subarray(0, Math.min(buf.length, 1024)).toString('latin1');
+  return head.includes('%PDF-');
+}
+
+function isPdfFile(filePath: string): boolean {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const head = Buffer.alloc(1024);
+      const bytesRead = fs.readSync(fd, head, 0, head.length, 0);
+      return isPdfBuffer(head.subarray(0, bytesRead));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function upsertBookMeta(meta: ServerBookMeta, preserveExistingStructure = true): ServerBookMeta {
+  const deletedIds = readDeletedBookIds();
+  if (deletedIds.has(meta.id)) {
+    deletedIds.delete(meta.id);
+    writeDeletedBookIds(deletedIds);
+  }
+
+  const list = readBooksIndex();
+  const existingIdx = list.findIndex((b) => b.id === meta.id);
+  const bundled = readBundledBooksIndex().find((b) => b.id === meta.id);
+  const prev = existingIdx >= 0 ? list[existingIdx] : bundled;
+
+  const saved: ServerBookMeta = {
+    ...meta,
+    units: preserveExistingStructure
+      ? Array.isArray(meta.units) && meta.units.length > 0
+        ? meta.units
+        : prev?.units
+      : meta.units,
+    lessons: preserveExistingStructure
+      ? Array.isArray(meta.lessons) && meta.lessons.length > 0
+        ? meta.lessons
+        : prev?.lessons
+      : meta.lessons,
+    addedAt: prev?.addedAt || meta.addedAt,
+  };
+
+  if (existingIdx >= 0) {
+    list[existingIdx] = saved;
+  } else {
+    list.unshift(saved);
+  }
+  writeBooksIndex(list);
+  return saved;
+}
+
+function removeDirSafe(dirPath: string): void {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+app.get('/api/books', (req: Request, res: Response) => {
+  try {
+    const subjectFilter = typeof req.query.subject === 'string' ? req.query.subject.trim() : '';
+    const valid = readMergedBooks();
+    const filtered = subjectFilter ? valid.filter((b) => b.subject === subjectFilter) : valid;
+    res.json({ books: filtered });
+  } catch (error) {
+    console.error('Error listing /api/books:', error);
+    res.status(500).json({ error: 'تعذر تحميل قائمة الكتب من الخادم.' });
+  }
+});
+
+// Chunked upload endpoints for large PDFs (avoids Cloud Run ~32 MB request body limits)
+app.post('/api/books/upload/init', (req: Request, res: Response) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const totalChunks = Number(body.totalChunks);
+    const totalSize = Number(body.totalSize);
+    if (
+      !Number.isInteger(totalChunks) ||
+      totalChunks < 1 ||
+      totalChunks > MAX_CHUNK_COUNT ||
+      !Number.isFinite(totalSize) ||
+      totalSize < 5 ||
+      totalSize > MAX_BOOK_PDF_BYTES
+    ) {
+      res.status(400).json({ error: 'حجم الملف أو عدد الأجزاء غير صالح.' });
+      return;
+    }
+
+    const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+    const bookId = VALID_BOOK_ID_RE.test(rawId)
+      ? rawId
+      : `book_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const uploadId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const uploadDir = resolveUploadDir(uploadId);
+    if (!uploadDir) {
+      res.status(500).json({ error: 'تعذر تهيئة جلسة الرفع.' });
+      return;
+    }
+
+    const session: ChunkUploadSession = {
+      uploadId,
+      bookId,
+      subject: typeof body.subject === 'string' && body.subject.trim() ? body.subject.trim() : 'french',
+      bookType: body.bookType === 'cahier' ? 'cahier' : 'livre',
+      name:
+        typeof body.name === 'string' && body.name.trim()
+          ? body.name.trim().slice(0, 140)
+          : 'كتاب فرنسية',
+      fileName:
+        typeof body.fileName === 'string' && body.fileName.trim()
+          ? body.fileName.trim().slice(0, 180)
+          : `${bookId}.pdf`,
+      pageCount:
+        typeof body.pageCount === 'number' && Number.isFinite(body.pageCount) && body.pageCount >= 1
+          ? Math.floor(body.pageCount)
+          : 1,
+      totalSize: Math.floor(totalSize),
+      totalChunks,
+      addedAt:
+        typeof body.addedAt === 'number' && Number.isFinite(body.addedAt) && body.addedAt > 0
+          ? Math.floor(body.addedAt)
+          : Date.now(),
+      replaceExisting: Boolean(body.replaceExisting),
+      clearStructure: Boolean(body.clearStructure),
+      createdAt: Date.now(),
+    };
+
+    fs.mkdirSync(uploadDir, { recursive: true });
+    fs.writeFileSync(path.join(uploadDir, 'meta.json'), JSON.stringify(session), 'utf8');
+    res.status(201).json({ uploadId, bookId });
+  } catch (error) {
+    console.error('Error initializing chunk upload:', error);
+    res.status(500).json({ error: 'تعذر تهيئة رفع الكتاب على الخادم.' });
+  }
+});
+
+app.put(
+  '/api/books/upload/:uploadId/chunk/:index',
+  express.raw({ type: ['application/octet-stream', 'application/pdf'], limit: MAX_CHUNK_BYTES }),
+  (req: Request, res: Response) => {
+    try {
+      const uploadId = req.params.uploadId;
+      const chunkIndex = parseInt(req.params.index, 10);
+      const uploadDir = resolveUploadDir(uploadId);
+      if (!uploadDir || !fs.existsSync(path.join(uploadDir, 'meta.json'))) {
+        res.status(404).json({ error: 'جلسة الرفع غير موجودة.' });
+        return;
+      }
+
+      const session = JSON.parse(fs.readFileSync(path.join(uploadDir, 'meta.json'), 'utf8')) as ChunkUploadSession;
+      if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= session.totalChunks) {
+        res.status(400).json({ error: 'رقم الجزء غير صالح.' });
+        return;
+      }
+
+      const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (chunkBuf.length === 0) {
+        res.status(400).json({ error: 'الجزء المرسل فارغ.' });
+        return;
+      }
+
+      fs.writeFileSync(path.join(uploadDir, `chunk_${chunkIndex}.part`), chunkBuf);
+      res.json({ ok: true, index: chunkIndex, size: chunkBuf.length });
+    } catch (error) {
+      console.error('Error uploading PDF chunk:', error);
+      res.status(500).json({ error: 'تعذر حفظ جزء من ملف الكتاب.' });
+    }
+  },
+);
+
+app.post('/api/books/upload/:uploadId/complete', async (req: Request, res: Response) => {
+  let uploadDir: string | null = null;
+  try {
+    const uploadId = req.params.uploadId;
+    uploadDir = resolveUploadDir(uploadId);
+    if (!uploadDir || !fs.existsSync(path.join(uploadDir, 'meta.json'))) {
+      res.status(404).json({ error: 'جلسة الرفع غير موجودة.' });
+      return;
+    }
+
+    const session = JSON.parse(fs.readFileSync(path.join(uploadDir, 'meta.json'), 'utf8')) as ChunkUploadSession;
+    const pdfPath = resolveBookPdfPath(session.bookId);
+    if (!pdfPath) {
+      res.status(400).json({ error: 'معرّف الكتاب غير صالح.' });
+      return;
+    }
+
+    for (let i = 0; i < session.totalChunks; i += 1) {
+      if (!fs.existsSync(path.join(uploadDir, `chunk_${i}.part`))) {
+        res.status(400).json({ error: `الجزء رقم ${i + 1} مفقود.` });
+        return;
+      }
+    }
+
+    ensureBooksDir();
+    const tmpPdfPath = `${pdfPath}.assembling_${Date.now()}`;
+    const outStream = fs.createWriteStream(tmpPdfPath);
+    let assembledBytes = 0;
+
+    try {
+      for (let i = 0; i < session.totalChunks; i += 1) {
+        const partPath = path.join(uploadDir, `chunk_${i}.part`);
+        const partStat = fs.statSync(partPath);
+        assembledBytes += partStat.size;
+        if (assembledBytes > MAX_BOOK_PDF_BYTES) {
+          throw new Error('BOOK_TOO_LARGE');
+        }
+        await new Promise<void>((resolve, reject) => {
+          const rs = fs.createReadStream(partPath);
+          rs.on('error', reject);
+          rs.on('end', () => resolve());
+          rs.pipe(outStream, { end: false });
+        });
+      }
+      await new Promise<void>((resolve, reject) => {
+        outStream.on('error', reject);
+        outStream.end(() => resolve());
+      });
+    } catch (err) {
+      outStream.destroy();
+      try {
+        if (fs.existsSync(tmpPdfPath)) fs.unlinkSync(tmpPdfPath);
+      } catch {
+        // Ignore temp cleanup failure
+      }
+      throw err;
+    }
+
+    if (!isPdfFile(tmpPdfPath)) {
+      fs.unlinkSync(tmpPdfPath);
+      removeDirSafe(uploadDir);
+      res.status(400).json({ error: 'الملف المجمع ليس ملف PDF صالحًا.' });
+      return;
+    }
+
+    fs.renameSync(tmpPdfPath, pdfPath);
+
+    const body = (req.body ?? {}) as Partial<ServerBookMeta>;
+    const saved = upsertBookMeta(
+      {
+        id: session.bookId,
+        subject: session.subject,
+        bookType: session.bookType,
+        name: session.name,
+        fileName: session.fileName,
+        pageCount: session.pageCount,
+        fileSize: assembledBytes,
+        units: session.clearStructure ? undefined : Array.isArray(body.units) ? body.units : undefined,
+        lessons: session.clearStructure ? undefined : Array.isArray(body.lessons) ? body.lessons : undefined,
+        addedAt: session.addedAt,
+      },
+      !session.clearStructure,
+    );
+
+    removeDirSafe(uploadDir);
+    res.status(session.replaceExisting ? 200 : 201).json({ book: saved });
+  } catch (error) {
+    if (uploadDir) removeDirSafe(uploadDir);
+    console.error('Error completing chunk upload:', error);
+    res.status(500).json({ error: 'تعذر إتمام رفع الكتاب على الخادم.' });
+  }
+});
+
+app.post(
+  '/api/books',
+  express.raw({ type: ['application/pdf', 'application/octet-stream'], limit: MAX_BOOK_PDF_BYTES }),
+  (req: Request, res: Response) => {
+    try {
+      const pdfBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (pdfBuffer.length === 0 || !isPdfBuffer(pdfBuffer)) {
+        res.status(400).json({ error: 'الملف المرسل ليس ملف PDF صالحًا.' });
+        return;
+      }
+
+      const rawId = safeDecodeHeader(req.headers['x-book-id']).trim();
+      const id = VALID_BOOK_ID_RE.test(rawId)
+        ? rawId
+        : `book_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+      const pdfPath = resolveBookPdfPath(id);
+      if (!pdfPath) {
+        res.status(400).json({ error: 'معرّف الكتاب غير صالح.' });
+        return;
+      }
+
+      const subject = safeDecodeHeader(req.headers['x-book-subject'], 'french').trim() || 'french';
+      const rawType = safeDecodeHeader(req.headers['x-book-type'], 'livre').trim();
+      const bookType: 'livre' | 'cahier' = rawType === 'cahier' ? 'cahier' : 'livre';
+      const name = safeDecodeHeader(req.headers['x-book-name'], 'كتاب فرنسية').trim().slice(0, 140) || 'كتاب فرنسية';
+      const fileName = safeDecodeHeader(req.headers['x-book-filename'], `${id}.pdf`).trim().slice(0, 180) || `${id}.pdf`;
+      const rawPages = parseInt(safeDecodeHeader(req.headers['x-book-pages'], '1'), 10);
+      const pageCount = Number.isFinite(rawPages) && rawPages >= 1 ? rawPages : 1;
+      const rawAddedAt = parseInt(safeDecodeHeader(req.headers['x-book-added-at'], ''), 10);
+      const addedAt = Number.isFinite(rawAddedAt) && rawAddedAt > 0 ? rawAddedAt : Date.now();
+
+      ensureBooksDir();
+      fs.writeFileSync(pdfPath, pdfBuffer);
+
+      const saved = upsertBookMeta(
+        {
+          id,
+          subject,
+          bookType,
+          name,
+          fileName,
+          pageCount,
+          fileSize: pdfBuffer.byteLength,
+          addedAt,
+        },
+        true,
+      );
+
+      res.status(201).json({ book: saved });
+    } catch (error) {
+      console.error('Error uploading /api/books:', error);
+      res.status(500).json({ error: 'تعذر حفظ الكتاب على الخادم.' });
+    }
+  },
+);
+
+app.put(
+  '/api/books/:id/file',
+  express.raw({ type: ['application/pdf', 'application/octet-stream'], limit: MAX_BOOK_PDF_BYTES }),
+  (req: Request, res: Response) => {
+    try {
+      const id = req.params.id;
+      const pdfPath = resolveBookPdfPath(id);
+      if (!pdfPath) {
+        res.status(400).json({ error: 'معرّف الكتاب غير صالح.' });
+        return;
+      }
+      const pdfBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (pdfBuffer.length === 0 || !isPdfBuffer(pdfBuffer)) {
+        res.status(400).json({ error: 'الملف المرسل ليس ملف PDF صالحًا.' });
+        return;
+      }
+
+      const existing = readMergedBooks().find((b) => b.id === id);
+      if (!existing) {
+        res.status(404).json({ error: 'الكتاب غير موجود على الخادم.' });
+        return;
+      }
+
+      ensureBooksDir();
+      fs.writeFileSync(pdfPath, pdfBuffer);
+
+      const fileName = safeDecodeHeader(req.headers['x-book-filename'], existing.fileName).trim().slice(0, 180);
+      const rawPages = parseInt(safeDecodeHeader(req.headers['x-book-pages'], ''), 10);
+      const clearStructure = safeDecodeHeader(req.headers['x-clear-structure']) === 'true';
+
+      const updated = upsertBookMeta(
+        {
+          ...existing,
+          fileName: fileName || existing.fileName,
+          pageCount: Number.isFinite(rawPages) && rawPages >= 1 ? rawPages : existing.pageCount,
+          fileSize: pdfBuffer.byteLength,
+          units: clearStructure ? undefined : existing.units,
+          lessons: clearStructure ? undefined : existing.lessons,
+        },
+        !clearStructure,
+      );
+
+      res.json({ book: updated });
+    } catch (error) {
+      console.error('Error replacing /api/books/:id/file:', error);
+      res.status(500).json({ error: 'تعذر تحديث ملف الكتاب على الخادم.' });
+    }
+  },
+);
+
+app.patch('/api/books/:id', (req: Request, res: Response) => {
+  try {
+    const id = req.params.id;
+    if (!VALID_BOOK_ID_RE.test(id)) {
+      res.status(400).json({ error: 'معرّف الكتاب غير صالح.' });
+      return;
+    }
+
+    const existing = readMergedBooks().find((b) => b.id === id);
+    if (!existing) {
+      res.status(404).json({ error: 'الكتاب غير موجود على الخادم.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Partial<ServerBookMeta> & { clearStructure?: boolean };
+    const updated = upsertBookMeta(
+      {
+        ...existing,
+        name: typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 140) : existing.name,
+        bookType: body.bookType === 'cahier' || body.bookType === 'livre' ? body.bookType : existing.bookType,
+        fileName: typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName.trim().slice(0, 180) : existing.fileName,
+        pageCount: typeof body.pageCount === 'number' && Number.isFinite(body.pageCount) && body.pageCount >= 1
+          ? Math.floor(body.pageCount)
+          : existing.pageCount,
+        units: body.clearStructure
+          ? undefined
+          : Array.isArray(body.units)
+          ? body.units
+          : existing.units,
+        lessons: body.clearStructure
+          ? undefined
+          : Array.isArray(body.lessons)
+          ? body.lessons
+          : existing.lessons,
+      },
+      !body.clearStructure,
+    );
+
+    res.json({ book: updated });
+  } catch (error) {
+    console.error('Error updating /api/books/:id:', error);
+    res.status(500).json({ error: 'تعذر تحديث بيانات الكتاب على الخادم.' });
+  }
+});
+
+app.get('/api/books/:id/file', (req: Request, res: Response) => {
+  try {
+    const id = req.params.id;
+    const pdfPath = resolveAnyBookPdfPath(id);
+    if (!pdfPath) {
+      res.status(404).json({ error: 'ملف الكتاب غير موجود على الخادم.' });
+      return;
+    }
+
+    const stat = fs.statSync(pdfPath);
+    const total = stat.size;
+    const range = req.headers.range;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Disposition', `inline; filename="${id}.pdf"`);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+
+    if (range) {
+      const match = /bytes=(\d+)-(\d*)/.exec(range);
+      if (match) {
+        const start = parseInt(match[1], 10);
+        const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+        if (start >= 0 && start <= end && end < total) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          fs.createReadStream(pdfPath, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+
+    res.setHeader('Content-Length', String(total));
+    fs.createReadStream(pdfPath).pipe(res);
+  } catch (error) {
+    console.error('Error serving /api/books/:id/file:', error);
+    res.status(500).json({ error: 'تعذر قراءة ملف الكتاب من الخادم.' });
+  }
+});
+
+app.delete('/api/books/:id', (req: Request, res: Response) => {
+  try {
+    const id = req.params.id;
+    const pdfPath = resolveBookPdfPath(id);
+    if (!pdfPath) {
+      res.status(400).json({ error: 'معرّف الكتاب غير صالح.' });
+      return;
+    }
+
+    const list = readBooksIndex();
+    const filtered = list.filter((b) => b.id !== id);
+    writeBooksIndex(filtered);
+
+    if (fs.existsSync(pdfPath)) {
+      fs.unlinkSync(pdfPath);
+    }
+
+    const isBundled = readBundledBooksIndex().some((b) => b.id === id);
+    if (isBundled) {
+      const deletedIds = readDeletedBookIds();
+      deletedIds.add(id);
+      writeDeletedBookIds(deletedIds);
+    }
+
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Error deleting /api/books/:id:', error);
+    res.status(500).json({ error: 'تعذر حذف الكتاب من الخادم.' });
+  }
+});
+
 app.post('/api/tts', async (req: Request, res: Response) => {
   try {
     const { text, mode, speed } = req.body ?? {};
@@ -894,6 +1579,11 @@ app.post('/api/tutor', async (req: Request, res: Response) => {
 });
 
 async function startServer() {
+  // Never let unknown /api/* routes fall through to SPA HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'المسار المطلوب غير موجود.' });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -903,7 +1593,19 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('.mjs')) {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          }
+        },
+      }),
+    );
+    // Return real 404 for missing static assets instead of HTML fallback
+    app.use(['/assets', '/src/assets', '/books'], (_req: Request, res: Response) => {
+      res.status(404).end();
+    });
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });

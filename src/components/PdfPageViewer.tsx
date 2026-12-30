@@ -44,9 +44,12 @@ export const PdfPageViewer = React.forwardRef<PdfPageViewerHandle, PdfPageViewer
   ) => {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
+    const loadingTaskRef = useRef<pdfjsLib.PDFDocumentLoadingTask | null>(null);
     const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
 
     const [totalPages, setTotalPages] = useState<number>(0);
+    const [docVersion, setDocVersion] = useState<number>(0);
+    const [retryCount, setRetryCount] = useState<number>(0);
     const [zoom, setZoom] = useState<number>(compact ? 0.95 : 1.15);
     const [jumpInput, setJumpInput] = useState<string>(String(pageNumber));
     const [isLoadingDoc, setIsLoadingDoc] = useState<boolean>(true);
@@ -57,22 +60,34 @@ export const PdfPageViewer = React.forwardRef<PdfPageViewerHandle, PdfPageViewer
       setJumpInput(String(pageNumber));
     }, [pageNumber]);
 
-    // Load PDF document when bookId changes
+    // Load PDF document when bookId changes (or retry requested)
     useEffect(() => {
       let cancelled = false;
       setIsLoadingDoc(true);
+      setTotalPages(0);
       setErrorMsg('');
 
       async function loadPdf() {
         try {
-          if (pdfDocRef.current) {
-            await pdfDocRef.current.cleanup();
-            pdfDocRef.current = null;
+          if (renderTaskRef.current) {
+            renderTaskRef.current.cancel();
+            renderTaskRef.current = null;
           }
+          if (loadingTaskRef.current) {
+            const prevTask = loadingTaskRef.current;
+            loadingTaskRef.current = null;
+            await prevTask.destroy().catch(() => undefined);
+          }
+          if (pdfDocRef.current) {
+            const prevDoc = pdfDocRef.current;
+            pdfDocRef.current = null;
+            await prevDoc.cleanup().catch(() => undefined);
+          }
+
           const data = await getBookFileData(bookId);
           if (cancelled) return;
           if (!data) {
-            setErrorMsg('تعذر العثور على ملف الكتاب في المتصفح. جرّب رفعه مجددًا.');
+            setErrorMsg('تعذر العثور على ملف الكتاب. تأكّد من اتصالك بالإنترنت أو جرّب رفعه مجددًا.');
             setIsLoadingDoc(false);
             return;
           }
@@ -80,14 +95,19 @@ export const PdfPageViewer = React.forwardRef<PdfPageViewerHandle, PdfPageViewer
           const loadingTask = pdfjsLib.getDocument({
             data: new Uint8Array(data.slice(0)),
           });
+          loadingTaskRef.current = loadingTask;
           const doc = await loadingTask.promise;
           if (cancelled) {
-            await loadingTask.destroy();
+            await loadingTask.destroy().catch(() => undefined);
+            if (loadingTaskRef.current === loadingTask) {
+              loadingTaskRef.current = null;
+            }
             return;
           }
 
           pdfDocRef.current = doc;
           setTotalPages(doc.numPages);
+          setDocVersion((v) => v + 1);
           onTotalPagesLoaded?.(doc.numPages);
           if (pageNumber > doc.numPages) {
             onPageNumberChange(1);
@@ -109,9 +129,15 @@ export const PdfPageViewer = React.forwardRef<PdfPageViewerHandle, PdfPageViewer
         cancelled = true;
         if (renderTaskRef.current) {
           renderTaskRef.current.cancel();
+          renderTaskRef.current = null;
+        }
+        if (loadingTaskRef.current) {
+          const activeTask = loadingTaskRef.current;
+          loadingTaskRef.current = null;
+          void activeTask.destroy().catch(() => undefined);
         }
       };
-    }, [bookId]);
+    }, [bookId, retryCount]);
 
     // Render current page onto canvas
     useEffect(() => {
@@ -182,7 +208,7 @@ export const PdfPageViewer = React.forwardRef<PdfPageViewerHandle, PdfPageViewer
       return () => {
         cancelled = true;
       };
-    }, [pageNumber, zoom, totalPages, isLoadingDoc]);
+    }, [bookId, docVersion, pageNumber, zoom, isLoadingDoc]);
 
     // Expose high-resolution page capture for Gemini analysis & tutoring
     useImperativeHandle(ref, () => ({
@@ -328,8 +354,15 @@ export const PdfPageViewer = React.forwardRef<PdfPageViewerHandle, PdfPageViewer
           )}
 
           {errorMsg && (
-            <div className="my-auto max-w-md rounded-2xl border-2 border-pink-200 bg-pink-50 p-4 text-center text-sm font-bold text-pink-900">
-              {errorMsg}
+            <div className="my-auto max-w-md space-y-3 rounded-2xl border-2 border-pink-200 bg-pink-50 p-4 text-center text-sm font-bold text-pink-900">
+              <p>{errorMsg}</p>
+              <button
+                type="button"
+                onClick={() => setRetryCount((c) => c + 1)}
+                className="btn-press inline-flex items-center justify-center rounded-xl border-2 border-pink-300 bg-white px-4 py-1.5 text-xs font-extrabold text-pink-800 hover:bg-pink-100/70"
+              >
+                إعادة المحاولة
+              </button>
             </div>
           )}
           <canvas

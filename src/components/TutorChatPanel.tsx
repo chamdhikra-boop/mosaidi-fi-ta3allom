@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
+import MASCOT_IMAGE_URL from '../assets/images/bunny_teacher_avatar_1796632157976.jpg';
+import CHAT_EMPTY_IMAGE_URL from '../assets/images/bear_kitty_fruits_1796632157516.jpg';
 import {
   BookOpen,
   GraduationCap,
@@ -57,8 +59,6 @@ interface TutorChatPanelProps {
   showModeSwitcher?: boolean;
 }
 
-const MASCOT_IMAGE_URL = '/src/assets/images/bunny_teacher_avatar_1796632157976.jpg';
-const CHAT_EMPTY_IMAGE_URL = '/src/assets/images/bear_kitty_fruits_1796632157516.jpg';
 
 /**
  * Splits mixed Arabic/French text so French segments render in clean LTR isolation.

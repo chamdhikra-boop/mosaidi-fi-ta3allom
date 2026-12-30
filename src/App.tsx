@@ -65,11 +65,12 @@ import {
   SmilingStarSvg,
 } from './components/KidDecorations';
 
+import MASCOT_IMAGE_URL from './assets/images/bunny_teacher_avatar_1796632157976.jpg';
+import FRIENDS_BANNER_URL from './assets/images/kids_animal_friends_banner_1796632157197.jpg';
+import FOX_PENGUIN_IMAGE_URL from './assets/images/fox_penguin_study_1796632157500.jpg';
+import BEAR_KITTY_IMAGE_URL from './assets/images/bear_kitty_fruits_1796632157516.jpg';
+
 const CLIENT_REQUEST_TIMEOUT_MS = 35_000;
-const MASCOT_IMAGE_URL = '/src/assets/images/bunny_teacher_avatar_1796632157976.jpg';
-const FRIENDS_BANNER_URL = '/src/assets/images/kids_animal_friends_banner_1796632157197.jpg';
-const FOX_PENGUIN_IMAGE_URL = '/src/assets/images/fox_penguin_study_1796632157500.jpg';
-const BEAR_KITTY_IMAGE_URL = '/src/assets/images/bear_kitty_fruits_1796632157516.jpg';
 
 function resolveBookWorkflowType(
   book: Pick<StoredBook, 'bookType' | 'name'> | null | undefined,

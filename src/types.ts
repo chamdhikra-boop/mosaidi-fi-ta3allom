@@ -107,3 +107,21 @@ export interface ChatMessage {
   timestamp: number;
   comprehensionStatus?: ComprehensionStatus;
 }
+
+export interface LivreReferencePayload {
+  livreAvailable: boolean;
+  livreBookName?: string;
+  referenceFound: boolean;
+  matchedUnitTitle?: string;
+  matchedLessonTitle?: string;
+  matchedPageNumber?: number;
+  livrePageText?: string;
+  livreImageBase64?: string;
+  livreImageMimeType?: 'image/jpeg';
+  lessonCatalog?: Array<{
+    number: string;
+    title: string;
+    pageNumber: number;
+    unitTitle?: string;
+  }>;
+}

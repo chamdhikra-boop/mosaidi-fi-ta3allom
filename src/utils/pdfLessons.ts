@@ -1,6 +1,6 @@
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { ExtractedLesson, ExtractedUnit } from '../types';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+import { ExtractedLesson, ExtractedUnit, LivreReferencePayload, StoredBook } from '../types';
 import { getBookFileData } from './bookStorage';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -319,4 +319,239 @@ export async function captureBookPageSnapshot(
   } finally {
     await loadingTask.destroy();
   }
+}
+
+const livreTextCache = new Map<string, Array<{ pageNumber: number; text: string }>>();
+
+const FRENCH_STOPWORDS = new Set([
+  'les', 'des', 'une', 'avec', 'dans', 'pour', 'par', 'sur', 'sous', 'est', 'sont',
+  'pas', 'plus', 'que', 'qui', 'quoi', 'aux', 'cette', 'ces', 'cet', 'mon', 'ton',
+  'son', 'notre', 'votre', 'leur', 'leurs', 'mes', 'tes', 'ses', 'nos', 'vos',
+  'nous', 'vous', 'ils', 'elles', 'elle', 'lui', 'mais', 'donc', 'car', 'tout',
+  'tous', 'toute', 'toutes', 'aussi', 'bien', 'tres', 'comme', 'entre', 'sans',
+  'activite', 'exercice', 'page', 'lis', 'complete', 'ecris', 'entoure', 'souligne',
+  'relie', 'coche', 'reponds', 'phrases', 'texte', 'mots', 'tableau',
+  'نشاط', 'تمرين', 'صفحة', 'النشاط', 'التمرين', 'الصفحة', 'الكل', 'حل', 'شرح',
+]);
+
+function normalizeSearchText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\u0600-\u06ff\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractQueryKeywords(raw: string): string[] {
+  const normalized = normalizeSearchText(raw);
+  const tokens = normalized.split(' ');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tok of tokens) {
+    if (tok.length < 3) continue;
+    if (/^\d+$/.test(tok)) continue;
+    if (FRENCH_STOPWORDS.has(tok)) continue;
+    if (seen.has(tok)) continue;
+    seen.add(tok);
+    out.push(tok);
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function scoreMatch(targetText: string, keywords: string[]): number {
+  if (!targetText || keywords.length === 0) return 0;
+  const normalized = normalizeSearchText(targetText);
+  let score = 0;
+  for (const kw of keywords) {
+    if (normalized.includes(kw)) {
+      score += kw.length >= 6 ? 3 : 2;
+    }
+  }
+  return score;
+}
+
+async function getLivreIndexedTexts(
+  bookId: string,
+  data: ArrayBuffer,
+): Promise<Array<{ pageNumber: number; text: string }>> {
+  const cached = livreTextCache.get(bookId);
+  if (cached) return cached;
+
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(data.slice(0)) });
+  const doc = await loadingTask.promise;
+  try {
+    const maxPages = Math.min(doc.numPages, 150);
+    const pages: Array<{ pageNumber: number; text: string }> = [];
+    for (let p = 1; p <= maxPages; p++) {
+      try {
+        const page = await doc.getPage(p);
+        const content = await page.getTextContent();
+        const text = (content.items as Array<{ str?: string }>)
+          .map((item) => (typeof item.str === 'string' ? item.str : ''))
+          .filter(Boolean)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 3500);
+        if (text.length > 0) {
+          pages.push({ pageNumber: p, text });
+        }
+      } catch {
+        // Ignore single unreadable page
+      }
+    }
+    livreTextCache.set(bookId, pages);
+    return pages;
+  } finally {
+    await loadingTask.destroy();
+  }
+}
+
+export async function findLivreReferenceForExercise(
+  livreBook: StoredBook | null,
+  queryText: string,
+): Promise<LivreReferencePayload> {
+  if (!livreBook) {
+    return { livreAvailable: false, referenceFound: false };
+  }
+
+  let fileData: ArrayBuffer | null = null;
+  try {
+    fileData = await getBookFileData(livreBook.id);
+  } catch {
+    fileData = null;
+  }
+
+  if (!fileData) {
+    return {
+      livreAvailable: false,
+      livreBookName: livreBook.name,
+      referenceFound: false,
+    };
+  }
+
+  const units = livreBook.units || [];
+  const lessons = livreBook.lessons || [];
+  const lessonCatalog = lessons.slice(0, 25).map((l) => {
+    const matchedUnit = l.unitId
+      ? units.find((u) => u.id === l.unitId)
+      : l.unitNumber
+      ? units.find((u) => u.number === l.unitNumber)
+      : undefined;
+    return {
+      number: l.number,
+      title: l.title,
+      pageNumber: l.pageNumber,
+      unitTitle: matchedUnit?.title,
+    };
+  });
+
+  const keywords = extractQueryKeywords(queryText);
+
+  let matchedLesson: ExtractedLesson | null = null;
+  let matchedUnit: ExtractedUnit | null = null;
+  let bestLessonScore = 0;
+
+  for (const lesson of lessons) {
+    const unit = lesson.unitId
+      ? units.find((u) => u.id === lesson.unitId) || null
+      : null;
+    const score = scoreMatch(
+      `${lesson.title} ${lesson.summary || ''} ${unit?.title || ''}`,
+      keywords,
+    );
+    if (score > bestLessonScore) {
+      bestLessonScore = score;
+      matchedLesson = lesson;
+      matchedUnit = unit;
+    }
+  }
+
+  let targetPageNumber: number | null =
+    matchedLesson && bestLessonScore >= 2 ? matchedLesson.pageNumber : null;
+  let matchedPageText = '';
+
+  const indexedPages = await getLivreIndexedTexts(livreBook.id, fileData).catch(() => []);
+
+  if (targetPageNumber !== null) {
+    matchedPageText = indexedPages.find((p) => p.pageNumber === targetPageNumber)?.text || '';
+  }
+
+  if (targetPageNumber === null && indexedPages.length > 0 && keywords.length > 0) {
+    let bestPageScore = 0;
+    let bestPageEntry: { pageNumber: number; text: string } | null = null;
+
+    for (const entry of indexedPages) {
+      let score = scoreMatch(entry.text, keywords);
+      if (score > 0) {
+        const norm = normalizeSearchText(entry.text);
+        if (
+          norm.includes('je retiens') ||
+          norm.includes('grammaire') ||
+          norm.includes('conjugaison') ||
+          norm.includes('orthographe') ||
+          norm.includes('vocabulaire') ||
+          norm.includes('regle')
+        ) {
+          score += 2;
+        }
+      }
+      if (score > bestPageScore) {
+        bestPageScore = score;
+        bestPageEntry = entry;
+      }
+    }
+
+    if (bestPageEntry && bestPageScore >= 3) {
+      targetPageNumber = bestPageEntry.pageNumber;
+      matchedPageText = bestPageEntry.text;
+      if (!matchedUnit && units.length > 0) {
+        const sortedUnits = [...units].sort((a, b) => a.pageNumber - b.pageNumber);
+        for (const u of sortedUnits) {
+          if (bestPageEntry.pageNumber >= u.pageNumber) {
+            matchedUnit = u;
+          }
+        }
+      }
+    }
+  }
+
+  if (targetPageNumber === null) {
+    return {
+      livreAvailable: true,
+      livreBookName: livreBook.name,
+      referenceFound: false,
+      lessonCatalog,
+    };
+  }
+
+  let livreImageBase64: string | undefined;
+  let livreImageMimeType: 'image/jpeg' | undefined;
+
+  try {
+    const snap = await captureBookPageSnapshot(livreBook.id, targetPageNumber);
+    livreImageBase64 = snap.base64;
+    livreImageMimeType = snap.mimeType;
+    if (!matchedPageText && snap.pageText) {
+      matchedPageText = snap.pageText;
+    }
+  } catch {
+    // Keep text reference even if rendering snapshot fails
+  }
+
+  return {
+    livreAvailable: true,
+    livreBookName: livreBook.name,
+    referenceFound: Boolean(matchedPageText || livreImageBase64),
+    matchedUnitTitle: matchedUnit?.title,
+    matchedLessonTitle: matchedLesson?.title,
+    matchedPageNumber: targetPageNumber,
+    livrePageText: matchedPageText || undefined,
+    livreImageBase64,
+    livreImageMimeType,
+    lessonCatalog,
+  };
 }

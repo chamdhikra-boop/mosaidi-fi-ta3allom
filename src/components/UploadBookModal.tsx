@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { BookOpen, BookPlus, ClipboardList, FileUp, Loader2, ShieldCheck, X } from 'lucide-react';
 import { BookType, StoredBook } from '../types';
 import { saveBookInBrowser, updateBookInBrowser } from '../utils/bookStorage';

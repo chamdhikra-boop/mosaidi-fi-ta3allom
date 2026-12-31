@@ -125,10 +125,14 @@ export const TutorChatPanel: React.FC<TutorChatPanelProps> = ({
     };
   }, []);
 
+  const lastSubmitAtRef = useRef<number>(0);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const now = Date.now();
     const trimmed = draftText.trim();
-    if (!trimmed || isLoading) return;
+    if (!trimmed || isLoading || now - lastSubmitAtRef.current < 350) return;
+    lastSubmitAtRef.current = now;
     onDraftTextChange('');
     setSpeechNotice('');
     onSendMessage(trimmed);

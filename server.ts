@@ -10,11 +10,16 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
-const MODEL_NAME = 'gemini-4-hydrogen';
+const PORT = Number(process.env.PORT) || 3000;
+const MODEL_FALLBACK_CHAIN = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'] as const;
 const TTS_MODEL_NAME = 'gemini-3.8-flash-lite-tts';
 const TTS_VOICE_NAME = 'Kore';
-const GEMINI_TIMEOUT_MS = 30_000;
+const GEMINI_TIMEOUT_MS = 25_000;
+const MAX_RETRY_WAIT_BUDGET_MS = 45_000;
+const MIN_REQUEST_GAP_MS = 120;
+const DAILY_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+const SHORT_RATE_LIMIT_COOLDOWN_MS = 30 * 1000;
+const TIMEOUT_COOLDOWN_MS = 2 * 60 * 1000;
 
 const ALLOWED_IMAGE_MIMES = new Set([
   'image/jpeg',
@@ -78,7 +83,170 @@ function loadFrenchPrompt(): string {
   }
 }
 
-function mapGeminiError(error: unknown): { status: number; message: string; code: string } {
+const modelCooldownUntil = new Map<string, number>();
+let outboundQueue: Promise<void> = Promise.resolve();
+let lastOutboundStartAt = 0;
+
+function scheduleGeminiCall<T>(fn: () => Promise<T>): Promise<T> {
+  const run = async (): Promise<T> => {
+    const now = Date.now();
+    const waitMs = Math.max(0, lastOutboundStartAt + MIN_REQUEST_GAP_MS - now);
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    lastOutboundStartAt = Date.now();
+    return fn();
+  };
+
+  const resultPromise = outboundQueue.then(run, run);
+  outboundQueue = resultPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  return resultPromise;
+}
+
+function parseDurationToSeconds(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Numeric seconds (e.g., "12" or "12.5")
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const val = Number(trimmed);
+    return Number.isFinite(val) && val > 0 ? Math.ceil(val) : null;
+  }
+
+  // Google duration strings (e.g., "18h14m29.78s", "45.2s", "2m10s")
+  const match = trimmed.match(/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/i);
+  if (match && (match[1] || match[2] || match[3])) {
+    const hours = match[1] ? Number(match[1]) : 0;
+    const minutes = match[2] ? Number(match[2]) : 0;
+    const seconds = match[3] ? Number(match[3]) : 0;
+    const total = hours * 3600 + minutes * 60 + seconds;
+    return Number.isFinite(total) && total > 0 ? Math.ceil(total) : null;
+  }
+
+  return null;
+}
+
+function extractRetryAfterSeconds(error: unknown): number | null {
+  const errObj = error as {
+    message?: string;
+    details?: Array<{ retryDelay?: string; ['@type']?: string }>;
+    response?: { headers?: { get?: (k: string) => string | null } };
+  };
+
+  // 1. HTTP Retry-After header if exposed
+  const headerVal = errObj?.response?.headers?.get?.('retry-after');
+  if (headerVal) {
+    const secs = parseDurationToSeconds(headerVal);
+    if (secs !== null) return secs;
+    const dateMs = Date.parse(headerVal);
+    if (Number.isFinite(dateMs)) {
+      const diff = Math.ceil((dateMs - Date.now()) / 1000);
+      if (diff > 0) return diff;
+    }
+  }
+
+  // 2. Structured Google RPC RetryInfo details
+  if (Array.isArray(errObj?.details)) {
+    for (const detail of errObj.details) {
+      if (detail && typeof detail.retryDelay === 'string') {
+        const secs = parseDurationToSeconds(detail.retryDelay);
+        if (secs !== null) return secs;
+      }
+    }
+  }
+
+  // 3. Fallback parsing from serialized API error message
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const retryDelayMatch = msg.match(/"retryDelay"\s*:\s*"([^"]+)"/i);
+  if (retryDelayMatch?.[1]) {
+    const secs = parseDurationToSeconds(retryDelayMatch[1]);
+    if (secs !== null) return secs;
+  }
+
+  const pleaseRetryMatch = msg.match(/retry\s+(?:in|after)\s+([0-9hms.]+)/i);
+  if (pleaseRetryMatch?.[1]) {
+    const secs = parseDurationToSeconds(pleaseRetryMatch[1]);
+    if (secs !== null) return secs;
+  }
+
+  return null;
+}
+
+function isRateLimitError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  const lower = raw.toLowerCase();
+  const statusProp = (error as { status?: number })?.status;
+  return (
+    statusProp === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('exceeded your current quota')
+  );
+}
+
+function isDailyQuotaError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('perday') ||
+    lower.includes('per day') ||
+    lower.includes('requestsperday') ||
+    lower.includes('daily limit')
+  ) {
+    return true;
+  }
+  const retrySecs = extractRetryAfterSeconds(error);
+  return retrySecs !== null && retrySecs > 120;
+}
+
+function isTransientServerError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  const lower = raw.toLowerCase();
+  const statusProp = (error as { status?: number })?.status;
+  return (
+    statusProp === 500 ||
+    statusProp === 502 ||
+    statusProp === 503 ||
+    statusProp === 504 ||
+    lower.includes('503') ||
+    lower.includes('500') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('socket hang up')
+  );
+}
+
+function formatWaitDurationAr(seconds: number): string {
+  const safe = Math.max(1, Math.ceil(seconds));
+  if (safe < 60) {
+    return `${safe} ثانية`;
+  }
+  const totalMinutes = Math.ceil(safe / 60);
+  if (totalMinutes < 60) {
+    if (totalMinutes === 1) return 'دقيقة واحدة';
+    if (totalMinutes === 2) return 'دقيقتين';
+    return `${totalMinutes} دقائق`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  const hourText = hours === 1 ? 'ساعة' : hours === 2 ? 'ساعتين' : `${hours} ساعات`;
+  if (remMinutes === 0) return hourText;
+  return `${hourText} و${remMinutes} دقيقة`;
+}
+
+function mapGeminiError(error: unknown): {
+  status: number;
+  message: string;
+  code: string;
+  retryAfterSeconds?: number;
+} {
   const raw = error instanceof Error ? error.message : String(error);
   const lower = raw.toLowerCase();
   const statusProp = (error as { status?: number })?.status;
@@ -105,11 +273,26 @@ function mapGeminiError(error: unknown): { status: number; message: string; code
     };
   }
 
-  if (lower.includes('resource_exhausted') || statusProp === 429 || lower.includes('quota')) {
+  if (isRateLimitError(error) || lower.includes('quota')) {
+    const retryAfterSeconds = extractRetryAfterSeconds(error) ?? undefined;
+    const isDaily = isDailyQuotaError(error);
+    if (retryAfterSeconds) {
+      const waitLabel = formatWaitDurationAr(retryAfterSeconds);
+      return {
+        status: 429,
+        code: isDaily ? 'DAILY_QUOTA_EXCEEDED' : 'RATE_LIMITED',
+        retryAfterSeconds,
+        message: isDaily
+          ? `وصلت خدمة الذكاء الاصطناعي مؤقتًا إلى حد الاستخدام اليومي لدى مزوّد الخدمة. المدة المتبقية للتجدّد تقريبًا: ${waitLabel}.`
+          : `مزوّد الخدمة مشغول مؤقتًا بالطلبات. يرجى الانتظار ${waitLabel} ثم المحاولة مرة أخرى.`,
+      };
+    }
     return {
       status: 429,
-      code: 'QUOTA_EXCEEDED',
-      message: 'بلغ التطبيق الحد الأقصى المسموح به من الطلبات حاليًا. انتظر قليلاً ثم حاول مرة أخرى.',
+      code: isDaily ? 'DAILY_QUOTA_EXCEEDED' : 'RATE_LIMITED',
+      message: isDaily
+        ? 'وصلت خدمة الذكاء الاصطناعي مؤقتًا إلى حد الاستخدام اليومي لدى مزوّد الخدمة. يرجى المحاولة لاحقًا.'
+        : 'مزوّد الخدمة مشغول مؤقتًا بالطلبات. انتظر بضع ثوانٍ ثم حاول مرة أخرى.',
     };
   }
 
@@ -144,6 +327,18 @@ function mapGeminiError(error: unknown): { status: number; message: string; code
   };
 }
 
+function sendMappedError(res: Response, error: unknown): void {
+  const mapped = mapGeminiError(error);
+  if (mapped.status === 429 && mapped.retryAfterSeconds && mapped.retryAfterSeconds > 0) {
+    res.setHeader('Retry-After', String(mapped.retryAfterSeconds));
+  }
+  res.status(mapped.status).json({
+    error: mapped.message,
+    code: mapped.code,
+    ...(mapped.retryAfterSeconds ? { retryAfterSeconds: mapped.retryAfterSeconds } : {}),
+  });
+}
+
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -156,28 +351,131 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   }
 }
 
-async function withRetry<T>(fn: () => Promise<T>, retries = 1, delayMs = 700): Promise<T> {
-  try {
-    return await withTimeout(fn(), GEMINI_TIMEOUT_MS);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message.toLowerCase() : '';
-    const statusProp = (err as { status?: number })?.status;
-    const isTransient =
-      statusProp === 500 ||
-      statusProp === 502 ||
-      statusProp === 503 ||
-      statusProp === 504 ||
-      msg.includes('503') ||
-      msg.includes('500') ||
-      msg.includes('unavailable') ||
-      msg.includes('econnreset');
-    if (retries > 0 && isTransient) {
-      await new Promise((r) => setTimeout(r, delayMs));
-      return withRetry(fn, retries - 1, delayMs * 2);
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  options: { maxRetries?: number; baseDelayMs?: number; maxWaitBudgetMs?: number } = {},
+): Promise<T> {
+  const maxRetries = options.maxRetries ?? 3;
+  const baseDelayMs = options.baseDelayMs ?? 1500;
+  const maxWaitBudgetMs = options.maxWaitBudgetMs ?? MAX_RETRY_WAIT_BUDGET_MS;
+
+  let totalWaitedMs = 0;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await scheduleGeminiCall(() => withTimeout(fn(), GEMINI_TIMEOUT_MS));
+    } catch (err) {
+      lastError = err;
+      const rateLimited = isRateLimitError(err);
+      const dailyQuota = rateLimited && isDailyQuotaError(err);
+      const transient = isTransientServerError(err);
+
+      // Daily quota errors cannot be resolved by retrying the same model in a loop.
+      if (dailyQuota || (!rateLimited && !transient) || attempt >= maxRetries) {
+        throw err;
+      }
+
+      const hintedSeconds = rateLimited ? extractRetryAfterSeconds(err) : null;
+      const expDelayMs = baseDelayMs * Math.pow(2, attempt);
+      const jitterMs = Math.floor(Math.random() * 400);
+      let waitMs =
+        hintedSeconds !== null && hintedSeconds <= 20
+          ? hintedSeconds * 1000 + jitterMs
+          : Math.min(12_000, expDelayMs) + jitterMs;
+
+      if (totalWaitedMs + waitMs > maxWaitBudgetMs) {
+        const remaining = maxWaitBudgetMs - totalWaitedMs;
+        if (remaining < 1000) {
+          throw err;
+        }
+        waitMs = remaining;
+      }
+
+      totalWaitedMs += waitMs;
+      console.warn(
+        `Transient Gemini error (attempt ${attempt + 1}/${maxRetries + 1}), retrying in ${waitMs}ms...`,
+      );
+      await new Promise((r) => setTimeout(r, waitMs));
     }
-    throw err;
   }
+
+  throw lastError;
 }
+
+async function generateWithModelFallback<T>(
+  runner: (model: string) => Promise<T>,
+): Promise<T> {
+  const now = Date.now();
+  const orderedModels = [
+    ...MODEL_FALLBACK_CHAIN.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now),
+    ...MODEL_FALLBACK_CHAIN.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now),
+  ];
+
+  let lastError: unknown;
+  let lastRateLimitError: unknown = null;
+
+  for (let i = 0; i < orderedModels.length; i++) {
+    const model = orderedModels[i];
+    const cooldownEnd = modelCooldownUntil.get(model) ?? 0;
+
+    // Skip models still known to be in daily-quota cooldown unless it's the very last fallback.
+    if (cooldownEnd > Date.now() && i < orderedModels.length - 1) {
+      continue;
+    }
+
+    try {
+      const result = await withRetry(() => runner(model), {
+        maxRetries: 2,
+        baseDelayMs: 1500,
+        maxWaitBudgetMs: 22_000,
+      });
+      if (modelCooldownUntil.has(model)) {
+        modelCooldownUntil.delete(model);
+      }
+      return result;
+    } catch (err) {
+      lastError = err;
+      if (isRateLimitError(err)) {
+        lastRateLimitError = err;
+        const isDaily = isDailyQuotaError(err);
+        const cooldownMs = isDaily ? DAILY_QUOTA_COOLDOWN_MS : SHORT_RATE_LIMIT_COOLDOWN_MS;
+        modelCooldownUntil.set(model, Date.now() + cooldownMs);
+        console.warn(
+          `Model ${model} hit ${isDaily ? 'daily quota' : 'rate limit'}; trying next fallback model.`,
+        );
+        continue;
+      }
+      if (isTransientServerError(err) && i < orderedModels.length - 1) {
+        console.warn(`Model ${model} hit transient error; trying next fallback model.`);
+        continue;
+      }
+      if (err instanceof Error && err.message === 'GEMINI_TIMEOUT' && i < orderedModels.length - 1) {
+        modelCooldownUntil.set(model, Date.now() + TIMEOUT_COOLDOWN_MS);
+        console.warn(`Model ${model} timed out; trying next fallback model.`);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastRateLimitError ?? lastError;
+}
+
+const inFlightExtractions = new Map<
+  string,
+  Promise<{
+    units: Array<{ id: string; number: string; title: string; pageNumber: number }>;
+    lessons: Array<{
+      id: string;
+      number: string;
+      title: string;
+      pageNumber: number;
+      unitNumber?: string;
+      summary?: string;
+    }>;
+  }>
+>();
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -935,8 +1233,7 @@ app.post('/api/tts', async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error('Error in /api/tts:', error);
-    const mapped = mapGeminiError(error);
-    res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+    sendMappedError(res, error);
   }
 });
 
@@ -1008,17 +1305,21 @@ app.post('/api/analyze-page', async (req: Request, res: Response) => {
       .filter(Boolean)
       .join('\n');
 
+    const isLivreBook = bookType === 'livre';
+
     parts.push({
       text: isCahierBook
-        ? `${contextLines}\n\nحلّل هذه الصفحة فقط بدقة واستخرج التمارين والأنشطة الظاهرة فيها حسب رقم الصفحة فقط بصيغة JSON، دون استخراج أسماء دروس أو وحدات.`
-        : `${contextLines}\n\nحلّل المحتوى بدقة واستخرج قائمة الدروس والأنشطة والتمارين الظاهرة فيه فقط بصيغة JSON حسب المخطط المطلوب.`,
+        ? `${contextLines}\n\nحلّل هذه الصفحة من كراس النشاطات فقط بدقة، واستخرج التمارين والأنشطة الظاهرة فيها بنفس ترتيبها في الصفحة بصيغة JSON، دون استخراج أسماء دروس أو وحدات أو شروحات.`
+        : isLivreBook
+        ? `${contextLines}\n\nحلّل هذه الصفحة من كتاب الدروس فقط بدقة، واستخرج الدروس والمفاهيم والقواعد الظاهرة فيها بصيغة JSON. لا تستخرج أسئلة تمارين من كتاب الدروس.`
+        : `${contextLines}\n\nحلّل المحتوى بدقة واستخرج قائمة الأنشطة والتمارين الظاهرة فيه بنفس ترتيبها فقط بصيغة JSON حسب المخطط المطلوب.`,
     });
 
     const systemInstruction = isCahierBook
       ? `أنت محلّل صفحات كراس النشاطات (كتاب التمارين) للغة الفرنسية للسنة الرابعة ابتدائي (9–10 سنوات).
 القواعد الصارمة:
-1. اعتمد على رقم الصفحة المرفق فقط واستخرج التمارين والأنشطة الظاهرة في هذه الصفحة فقط.
-2. لا تستخرج أسماء الدروس أو عناوين الوحدات (Unités / Leçons)، ولا تخترع أبدًا أي تمرين أو رقم غير موجود.
+1. اعتمد على رقم الصفحة المرفق فقط واستخرج التمارين والأنشطة الظاهرة في هذه الصفحة فقط وبنفس ترتيبها في الصفحة.
+2. لا تستخرج أسماء الدروس أو عناوين الوحدات (Unités / Leçons)، ولا تخلط مع كتاب الدروس، ولا تخترع أبدًا أي تمرين أو رقم غير موجود.
 3. لكل نشاط أو تمرين حدد:
    - number: رقم النشاط أو التمرين كما هو في الصفحة (مثل: "1"، "2"، "Activité 1")، أو "—" إن لم يكن مرقّمًا.
    - title: عنوان التمرين أو نص التعليمة المختصر كما ورد (بالفرنسية مع توضيح بسيط بالعربية إن لزم).
@@ -1026,21 +1327,33 @@ app.post('/api/analyze-page', async (req: Request, res: Response) => {
    - type: يجب أن يكون واحدًا فقط من هاتين القيمتين حرفيًا: "نشاط" أو "تمرين".
 4. إذا كانت الصفحة غير مقروءة أو ضبابية أو فارغة، اجعل readable = false واكتب سببًا لطيفًا بالعربية في unreadableReason يطلب صورة أوضح أو رقم صفحة صحيحًا، واجعل activities مصفوفة فارغة [].
 5. حاول رصد رقم الصفحة المطبوع أسفل أو أعلى الصفحة إن ظهر في printedPageDetected.`
-      : `أنت محلّل صفحات كتب اللغة الفرنسية للسنة الرابعة ابتدائي (9–10 سنوات).
+      : isLivreBook
+      ? `أنت محلّل صفحات كتاب الدروس (Livre) للغة الفرنسية للسنة الرابعة ابتدائي (9–10 سنوات).
 القواعد الصارمة:
-1. استخرج فقط الدروس والأنشطة والتمارين الموجودة فعلاً في الصفحة أو النص المرسل.
+1. استخرج فقط الدروس والمفاهيم والقواعد الموجودة فعلاً في هذه الصفحة من كتاب الدروس.
+2. لا تستخدم كتاب الدروس كمصدر لاستخراج أسئلة التمارين، ولا تخلطه مع كراس النشاطات، ولا تخترع أبدًا أي عنوان أو نص غير موجود.
+3. لكل عنصر حدد:
+   - number: رقم الدرس أو القسم كما هو في الكتاب، أو "—" إن لم يكن مرقّمًا.
+   - title: عنوان الدرس أو القاعدة كما ورد (بالفرنسية مع توضيح بسيط بالعربية إن لزم).
+   - firstLine: أول سطر من محتوى الدرس أو القاعدة كما هو تقريبًا (بحد أقصى 120 حرفًا).
+   - type: يجب أن يكون القيمة "درس" فقط.
+4. إذا كانت الصفحة غير مقروءة أو ضبابية أو فارغة، اجعل readable = false واكتب سببًا لطيفًا بالعربية في unreadableReason، واجعل activities مصفوفة فارغة [].
+5. حاول رصد رقم الصفحة المطبوع أسفل أو أعلى الصفحة إن ظهر في printedPageDetected.`
+      : `أنت محلّل صفحات وأنشطة اللغة الفرنسية للسنة الرابعة ابتدائي (9–10 سنوات).
+القواعد الصارمة:
+1. استخرج فقط الدروس والأنشطة والتمارين الموجودة فعلاً في الصفحة أو النص المرسل وبنفس ترتيبها.
 2. لا تخترع أبدًا أي نشاط أو رقم أو نص غير موجود.
 3. لكل عنصر حدد:
-   - number: رقم النشاط كما هو في الكتاب (مثل: "1"، "2"، "Activité 1")، أو "—" إن لم يكن مرقّمًا.
+   - number: رقم النشاط كما هو في النص أو الصورة (مثل: "1"، "2"، "Activité 1")، أو "—" إن لم يكن مرقّمًا.
    - title: عنوان النشاط أو التمرين المختصر كما ورد (بالفرنسية مع توضيح بسيط بالعربية إن لزم).
    - firstLine: أول سطر من نص النشاط كما هو تقريبًا (بحد أقصى 120 حرفًا).
    - type: يجب أن يكون واحدًا فقط من هذه القيم الثلاث حرفيًا: "درس" أو "نشاط" أو "تمرين".
 4. إذا كانت الصفحة أو الصورة غير مقروءة أو ضبابية أو فارغة أو لا يمكن قراءة نص التمارين فيها بوضوح، اجعل readable = false واكتب سببًا لطيفًا بالعربية في unreadableReason يطلب صورة أوضح أو لصق النص يدويًا، واجعل activities مصفوفة فارغة [].
 5. حاول رصد رقم الصفحة المطبوع أسفل أو أعلى الصفحة إن ظهر في printedPageDetected.`;
 
-    const response = await withRetry(() =>
+    const response = await generateWithModelFallback((model) =>
       ai.models.generateContent({
-        model: MODEL_NAME,
+        model,
         contents: { parts },
         config: {
           systemInstruction,
@@ -1100,11 +1413,15 @@ app.post('/api/analyze-page', async (req: Request, res: Response) => {
 
     const allowedTypes = isCahierBook
       ? new Set(['نشاط', 'تمرين'])
+      : isLivreBook
+      ? new Set(['درس'])
       : new Set(['درس', 'نشاط', 'تمرين']);
     const normalizedActivities = Array.isArray(parsed.activities)
       ? parsed.activities.slice(0, 20).map((item, idx) => {
           const itemType = typeof item.type === 'string' && allowedTypes.has(item.type.trim())
             ? (item.type.trim() as 'درس' | 'نشاط' | 'تمرين')
+            : isLivreBook
+            ? 'درس'
             : 'نشاط';
           return {
             id: `act-${idx + 1}`,
@@ -1124,8 +1441,7 @@ app.post('/api/analyze-page', async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error('Error in /api/analyze-page:', error);
-    const mapped = mapGeminiError(error);
-    res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+    sendMappedError(res, error);
   }
 });
 
@@ -1186,112 +1502,125 @@ app.post('/api/extract-lessons', async (req: Request, res: Response) => {
    - summary: وصف مختصر من سطر واحد للدرس (اختياري).
 5. إذا لم يظهر أي عنوان وحدة أو درس واضح في المحتوى المرفق، أعد مصفوفة فارغة [] دون تخمين أو اختراع.`;
 
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: { parts },
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              units: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    number: { type: Type.STRING },
-                    title: { type: Type.STRING },
-                    pageNumber: { type: Type.INTEGER },
+    const extractionKey = `${cleanBookName}|${maxPage}|${hasOutline ? outlineLessons.length : 0}|${hasTexts ? pageTexts.length : 0}|${hasImages ? tocImages.length : 0}`;
+    let extractionPromise = inFlightExtractions.get(extractionKey);
+
+    if (!extractionPromise) {
+      extractionPromise = (async () => {
+        const response = await generateWithModelFallback((model) =>
+          ai.models.generateContent({
+            model,
+            contents: { parts },
+            config: {
+              systemInstruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  units: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        number: { type: Type.STRING },
+                        title: { type: Type.STRING },
+                        pageNumber: { type: Type.INTEGER },
+                      },
+                      required: ['number', 'title', 'pageNumber'],
+                    },
                   },
-                  required: ['number', 'title', 'pageNumber'],
-                },
-              },
-              lessons: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    number: { type: Type.STRING },
-                    title: { type: Type.STRING },
-                    pageNumber: { type: Type.INTEGER },
-                    unitNumber: { type: Type.STRING },
-                    summary: { type: Type.STRING },
+                  lessons: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        number: { type: Type.STRING },
+                        title: { type: Type.STRING },
+                        pageNumber: { type: Type.INTEGER },
+                        unitNumber: { type: Type.STRING },
+                        summary: { type: Type.STRING },
+                      },
+                      required: ['number', 'title', 'pageNumber'],
+                    },
                   },
-                  required: ['number', 'title', 'pageNumber'],
                 },
+                required: ['units', 'lessons'],
               },
             },
-            required: ['units', 'lessons'],
-          },
-        },
-      }),
-    );
+          }),
+        );
 
-    const rawText = (response.text ?? '{}')
-      .trim()
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/```\s*$/i, '')
-      .trim();
-    const parsed = JSON.parse(rawText || '{}') as {
-      units?: Array<{ number?: string; title?: string; pageNumber?: number }>;
-      lessons?: Array<{
-        number?: string;
-        title?: string;
-        pageNumber?: number;
-        unitNumber?: string;
-        summary?: string;
-      }>;
-    };
+        const rawText = (response.text ?? '{}')
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
+        const parsed = JSON.parse(rawText || '{}') as {
+          units?: Array<{ number?: string; title?: string; pageNumber?: number }>;
+          lessons?: Array<{
+            number?: string;
+            title?: string;
+            pageNumber?: number;
+            unitNumber?: string;
+            summary?: string;
+          }>;
+        };
 
-    const units = Array.isArray(parsed.units)
-      ? parsed.units
-          .slice(0, 25)
-          .filter((item) => typeof item.title === 'string' && item.title.trim().length > 0)
-          .map((item, idx) => ({
-            id: `unit-${idx + 1}`,
-            number:
-              typeof item.number === 'string' && item.number.trim()
-                ? item.number.trim()
-                : String(idx + 1),
-            title: item.title!.trim(),
-            pageNumber:
-              typeof item.pageNumber === 'number' && Number.isFinite(item.pageNumber)
-                ? Math.min(maxPage, Math.max(1, Math.round(item.pageNumber)))
-                : 1,
-          }))
-      : [];
+        const units = Array.isArray(parsed.units)
+          ? parsed.units
+              .slice(0, 25)
+              .filter((item) => typeof item.title === 'string' && item.title.trim().length > 0)
+              .map((item, idx) => ({
+                id: `unit-${idx + 1}`,
+                number:
+                  typeof item.number === 'string' && item.number.trim()
+                    ? item.number.trim()
+                    : String(idx + 1),
+                title: item.title!.trim(),
+                pageNumber:
+                  typeof item.pageNumber === 'number' && Number.isFinite(item.pageNumber)
+                    ? Math.min(maxPage, Math.max(1, Math.round(item.pageNumber)))
+                    : 1,
+              }))
+          : [];
 
-    const lessons = Array.isArray(parsed.lessons)
-      ? parsed.lessons
-          .slice(0, 35)
-          .filter((item) => typeof item.title === 'string' && item.title.trim().length > 0)
-          .map((item, idx) => ({
-            id: `lesson-${idx + 1}`,
-            number:
-              typeof item.number === 'string' && item.number.trim()
-                ? item.number.trim()
-                : String(idx + 1),
-            title: item.title!.trim(),
-            pageNumber:
-              typeof item.pageNumber === 'number' && Number.isFinite(item.pageNumber)
-                ? Math.min(maxPage, Math.max(1, Math.round(item.pageNumber)))
-                : 1,
-            unitNumber:
-              typeof item.unitNumber === 'string' && item.unitNumber.trim()
-                ? item.unitNumber.trim()
-                : undefined,
-            summary: typeof item.summary === 'string' ? item.summary.trim() : undefined,
-          }))
-      : [];
+        const lessons = Array.isArray(parsed.lessons)
+          ? parsed.lessons
+              .slice(0, 35)
+              .filter((item) => typeof item.title === 'string' && item.title.trim().length > 0)
+              .map((item, idx) => ({
+                id: `lesson-${idx + 1}`,
+                number:
+                  typeof item.number === 'string' && item.number.trim()
+                    ? item.number.trim()
+                    : String(idx + 1),
+                title: item.title!.trim(),
+                pageNumber:
+                  typeof item.pageNumber === 'number' && Number.isFinite(item.pageNumber)
+                    ? Math.min(maxPage, Math.max(1, Math.round(item.pageNumber)))
+                    : 1,
+                unitNumber:
+                  typeof item.unitNumber === 'string' && item.unitNumber.trim()
+                    ? item.unitNumber.trim()
+                    : undefined,
+                summary: typeof item.summary === 'string' ? item.summary.trim() : undefined,
+              }))
+          : [];
 
-    res.json({ units, lessons });
+        return { units, lessons };
+      })().finally(() => {
+        inFlightExtractions.delete(extractionKey);
+      });
+
+      inFlightExtractions.set(extractionKey, extractionPromise);
+    }
+
+    const result = await extractionPromise;
+    res.json(result);
   } catch (error) {
     console.error('Error in /api/extract-lessons:', error);
-    const mapped = mapGeminiError(error);
-    res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+    sendMappedError(res, error);
   }
 });
 
@@ -1313,6 +1642,7 @@ app.post('/api/tutor', async (req: Request, res: Response) => {
       imageBase64,
       imageMimeType,
       textContent,
+      livreReference,
     } = req.body ?? {};
 
     if (subject && subject !== 'french') {
@@ -1345,6 +1675,46 @@ app.post('/api/tutor', async (req: Request, res: Response) => {
         return;
       }
     }
+
+    const refObj = livreReference && typeof livreReference === 'object' ? (livreReference as {
+      livreAvailable?: boolean;
+      livreBookName?: string;
+      referenceFound?: boolean;
+      matchedUnitTitle?: string;
+      matchedLessonTitle?: string;
+      matchedPageNumber?: number;
+      livrePageText?: string;
+      livreImageBase64?: string;
+      livreImageMimeType?: string;
+      lessonCatalog?: Array<{ number?: string; title?: string; pageNumber?: number; unitTitle?: string }>;
+    }) : null;
+
+    const hasLivreRefImage =
+      bookType !== 'livre' &&
+      Boolean(
+        refObj?.livreImageBase64 &&
+          typeof refObj.livreImageBase64 === 'string' &&
+          refObj.livreImageBase64.length > 0 &&
+          refObj.livreImageBase64.length <= 6_500_000 &&
+          (!refObj.livreImageMimeType || ALLOWED_IMAGE_MIMES.has(refObj.livreImageMimeType)),
+      );
+    const hasLivreRefText =
+      bookType !== 'livre' &&
+      Boolean(refObj?.livrePageText && typeof refObj.livrePageText === 'string' && refObj.livrePageText.trim().length > 0);
+    const livreAvailable = Boolean(refObj?.livreAvailable);
+    const livreReferenceFound = Boolean(refObj?.referenceFound && (hasLivreRefImage || hasLivreRefText));
+    const livreRefName =
+      typeof refObj?.livreBookName === 'string' && refObj.livreBookName.trim()
+        ? refObj.livreBookName.trim().slice(0, 120)
+        : 'كتاب الدروس';
+    const livreCatalogText =
+      Array.isArray(refObj?.lessonCatalog) && refObj.lessonCatalog.length > 0
+        ? refObj.lessonCatalog
+            .slice(0, 20)
+            .filter((l) => l && typeof l.title === 'string' && l.title.trim())
+            .map((l) => `- ص ${l.pageNumber || '?'}: ${l.title!.trim()}${l.unitTitle ? ` (${l.unitTitle})` : ''}`)
+            .join('\n')
+        : '';
 
     const frenchPrompt = loadFrenchPrompt() || `اسم الشخصية: معلّم الفرنسية الذكي – السنة الرابعة ابتدائي.
 أنت معلّم لغة فرنسية صبور ومتخصص لتلاميذ السنة الرابعة ابتدائي (9–10 سنوات) وفق البرنامج الجزائري. اشرح بالعربية الفصحى المبسطة فقط دون عامية، قدّم فكرة واحدة في كل مرة، اكتب الفرنسية بإملاء سليم دون تهجئة عربية، التزم بالكتاب والأنشطة المرفقة ولا تخترع، اتبع التسلسل التعليمي، وضّح سبب الخطأ بلطف مع مثال مشابه وفرصة ثانية، واحمِ خصوصية التلميذ.`;
@@ -1384,12 +1754,37 @@ app.post('/api/tutor', async (req: Request, res: Response) => {
       }
     }
 
+    const livreReferenceStatusNote =
+      bookType === 'livre'
+        ? ''
+        : livreReferenceFound
+        ? `\nحالة المرجع من كتاب الدروس: متوفر ومقروء فعليًا (${livreRefName}${refObj?.matchedUnitTitle ? ` — ${refObj.matchedUnitTitle}` : ''}${refObj?.matchedLessonTitle ? ` — الدرس: ${refObj.matchedLessonTitle}` : ''}${refObj?.matchedPageNumber ? ` — صفحة ${refObj.matchedPageNumber}` : ''}). التزم بما ورد فيه لشرح القاعدة ولا تخترع محتوى من خارجه.`
+        : livreAvailable
+        ? `\nحالة المرجع من كتاب الدروس: ملف «${livreRefName}» موجود في المكتبة، لكن لم يُعثر تلقائيًا على الصفحة المطابقة لهذا التمرين داخله.${livreCatalogText ? `\nقائمة الدروس المستخرجة فعليًا من كتاب الدروس:\n${livreCatalogText}` : ''}\nصرّح بأمانة أنك لم تعثر على صفحة الدرس المطابقة في كتاب الدروس المرفوع ولا تخمّن رقم صفحة أو تقتبس نصًا غير موجود، ثم حلّ التمرين الظاهر في كراس النشاطات بدقة مع شرح القاعدة التربوية المناسبة.`
+        : `\nحالة المرجع من كتاب الدروس: ملف كتاب الدروس غير مرفوع حاليًا في مكتبة التطبيق. صرّح بذلك بوضوح في بداية ردّك ولا تدّعِ أنك قرأت صفحة من كتاب الدروس أو تخمّن رقم صفحة، ثم اقرأ التمرين المرفق من كراس النشاطات بدقة وحلّه كاملًا مع شرح مبسط لكل إجابة.`;
+
     const modeRule =
       bookType === 'livre' && mode === 'explain'
-        ? 'الوضع الحالي: «شرح الدرس» (مسار كتاب الدروس Livre). لا تعرض الشرح كاملًا دفعة واحدة! ابدأ بتقديم عنوان الدرس بالفرنسية ومعناه بالعربية الفصحى المبسطة وهدفه، ثم قدّم فكرة أو مفردة واحدة تدريجيًا مع مثال فرنسي من الحياة اليومية وشرحه بالعربية ودعوة التلميذ للاستماع وتكراره، واطرح سؤالًا واحدًا فقط وانتظر إجابته.'
+        ? `الوضع الحالي: «شرح الدرس» (المصدر الأساسي والوحيد: كتاب الدروس — Livre).
+التزم التزامًا صارمًا بالتالي:
+- اعتمد فقط على صفحة كتاب الدروس المرفقة، واستخدم مصطلحات الكتاب وأمثلته كما هي دون استبدالها بمحتوى عشوائي من الإنترنت.
+- لا تستخدم كتاب الدروس لاستخراج أسئلة تمارين ولا تخلطه مع كراس النشاطات.
+- قدّم شرحًا مبسطًا ومناسبًا لمستوى السنة الرابعة ابتدائي:
+  1) عنوان الدرس بالفرنسية ومعناه بالعربية الفصحى المبسطة.
+  2) الهدف من الدرس بعبارة قصيرة وواضحة.
+  3) شرح القاعدة والمفاهيم الأساسية خطوة خطوة بلغة مبسطة مع أمثلة تطبيقية من الكتاب قبل الانتقال إلى أي تمرين.
+  4) في الختام اطرح سؤال فهم بسيطًا واحدًا لتثبيت المعلومة.
+- إذا لم تجد القاعدة أو كانت الصفحة غير واضحة أو ناقصة، صرّح بذلك بوضوح ولا تخمّن.`
         : mode === 'explain'
-        ? 'الوضع الحالي: «اشرح الدرس / النشاط». اتبع التسلسل التربوي بشرح فكرة واحدة صغيرة ومبسطة فقط بالعربية الفصحى المبسطة مع مثال فرنسي مضبوط، ثم توقّف واسأل التلميذ سؤالًا واحدًا بسيطًا للتأكد من فهمه ولا تكمل الشرح دفعة واحدة.'
-        : 'الوضع الحالي: «حل النشاط خطوة بخطوة» (كتاب النشاطات). لا تكشف الحل النهائي أبدًا! اقرأ النشاط وحدّد المطلوب بإيجاز بالعربية الفصحى، واشرح خطوة واحدة صغيرة أو قدّم مثالًا تمهيديًا واطرح سؤالًا واحدًا، ثم انتظر إجابة التلميذ.';
+        ? `الوضع الحالي: «اشرح الدرس / المفهوم».
+التزم بمصدر الشرح المرفق فقط دون خلط بين كتاب الدروس وكراس النشاطات، وقدّم شرحًا مبسطًا للقاعدة مع أمثلة تطبيقية مناسبة لمستوى السنة الرابعة ابتدائي قبل الانتقال إلى التمارين. إذا لم تكن القاعدة أو الصفحة مرفقة بوضوح، صرّح بذلك ولا تخمّن.${livreReferenceStatusNote}`
+        : `الوضع الحالي: «حل التمرين كاملًا مع الشرح» (المصدر الأساسي للتمارين: كراس النشاطات — Cahier d’activités، والمرجع الأساسي للقاعدة: كتاب الدروس — Livre).
+التزم التزامًا صارمًا بالتسلسل والضوابط الآتية:
+1) حدّد الدرس والقاعدة المرتبطة بالتمرين.
+2) ارجع إلى كتاب الدروس المرفق لفهم القاعدة (وإن لم يكن متوفرًا أو لم تُعثر على الصفحة المطابقة، صرّح بذلك بأمانة دون تخمين أو اختراع رقم صفحة).
+3) طبّق القاعدة على أسئلة كراس النشاطات المقروءة فعليًا من الصفحة المرفقة فقط.
+4) اقرأ نص التمرين بدقة وحلّه كاملًا مع الحفاظ على نفس ترتيب الأسئلة كما وردت في كراس النشاطات، وقدّم الإجابة الصحيحة مع شرح تعليمي مبسط لكل إجابة حتى يفهم التلميذ طريقة الحل وليس الإجابة فقط.
+- لا تخترع أي سؤال أو فرع أو إجابة غير موجودة في الصفحة المرفقة، ولا تستعمل كراس النشاطات كمصدر لشرح الدروس بدل كتاب الدروس.${livreReferenceStatusNote}`;
 
     const repeatedDifficultyCue =
       consecutiveNeedsHelp >= 2
@@ -1420,7 +1815,29 @@ app.post('/api/tutor', async (req: Request, res: Response) => {
 - ${modeRule}${repeatedDifficultyCue}`;
 
     const baseParts: Array<{ inlineData?: { mimeType: string; data: string }; text?: string }> = [];
+    if (hasLivreRefImage && refObj?.livreImageBase64) {
+      baseParts.push({
+        text: `--- المصدر الأول (للشرح والقاعدة فقط — كتاب الدروس: ${livreRefName}${refObj.matchedPageNumber ? `، صفحة ${refObj.matchedPageNumber}` : ''}${refObj.matchedLessonTitle ? `، الدرس: ${refObj.matchedLessonTitle}` : ''}) ---`,
+      });
+      baseParts.push({
+        inlineData: {
+          mimeType: refObj.livreImageMimeType || 'image/jpeg',
+          data: refObj.livreImageBase64,
+        },
+      });
+    }
+    if (hasLivreRefText && refObj?.livrePageText) {
+      baseParts.push({
+        text: `نص مستخرج فعليًا من كتاب الدروس (${livreRefName}${refObj.matchedPageNumber ? `، صفحة ${refObj.matchedPageNumber}` : ''}):\n${refObj.livrePageText.slice(0, 3500)}\n--- نهاية مصدر كتاب الدروس ---`,
+      });
+    }
     if (hasImage) {
+      baseParts.push({
+        text:
+          bookType === 'livre'
+            ? `--- المصدر الوحيد للشرح (كتاب الدروس: ${cleanBook}، صفحة ${cleanPage}) ---`
+            : `--- المصدر الأساسي للتمارين والأسئلة (كراس النشاطات: ${cleanBook}، صفحة ${cleanPage}) ---`,
+      });
       baseParts.push({
         inlineData: {
           mimeType: typeof imageMimeType === 'string' ? imageMimeType : 'image/jpeg',
@@ -1429,9 +1846,11 @@ app.post('/api/tutor', async (req: Request, res: Response) => {
       });
     }
     const sourceIntro = hasText
-      ? `هذا هو النص المرفق من الكتاب أو النشاط:\n${String(textContent).slice(0, 6000)}\n\n`
+      ? `${bookType === 'livre' ? 'نص صفحة كتاب الدروس المرفق' : 'نص التمرين / الصفحة المرفقة'}:\n${String(textContent).slice(0, 6000)}\n\n`
       : hasImage
-      ? 'هذه صورة الصفحة/النشاط المرفقة.\n\n'
+      ? bookType === 'livre'
+        ? 'هذه صورة صفحة كتاب الدروس المرفقة.\n\n'
+        : 'هذه صورة صفحة كراس النشاطات (التمارين) المرفقة.\n\n'
       : `الدرس المختار من كتاب الدروس: ${lessonDesc}\n\n`;
 
     const contents: Array<{ role: 'user' | 'model'; parts: Array<{ inlineData?: { mimeType: string; data: string }; text?: string }> }> = [];
@@ -1439,14 +1858,14 @@ app.post('/api/tutor', async (req: Request, res: Response) => {
     const actionPromptMap: Record<string, string> = {
       start:
         bookType === 'livre' && mode === 'explain'
-          ? `ابدأ بتقديم الدرس «${selectedLesson?.title || activityDesc}» وفق آلية تقديم الدرس: قدّم عنوان الدرس بالفرنسية ومعناه بالعربية الفصحى المبسطة وهدفه، ثم الفكرة أو المفردة الأولى بمثال من الحياة اليومية أو الصورة ودعوة للاستماع والتكرار، واطرح عليّ سؤالًا واحدًا فقط وانتظر إجابتي.`
+          ? `اشرح لي الدرس «${selectedLesson?.title || activityDesc}» بالاعتماد فقط على كتاب الدروس المرفق: قدّم عنوان الدرس ومعناه بالعربية الفصحى المبسطة وهدفه، ثم اشرح القاعدة والمفاهيم الأساسية بأمثلة تطبيقية من الكتاب قبل الانتقال إلى التمارين. إذا لم تكن القاعدة أو الصفحة واضحة، صرّح بذلك ولا تخمّن.`
           : mode === 'explain'
-          ? 'ابدأ بشرح أول فكرة صغيرة ومبسطة فقط من هذا الدرس أو النشاط بالعربية الفصحى المبسطة مع مثال فرنسي واضح، ثم توقف واسألني سؤالًا واحدًا.'
-          : 'اقرأ المطلوب في هذا النشاط بالعربية الفصحى المبسطة، وساعدني في أول خطوة صغيرة فقط بتلميح أو سؤال تمهيدي واحد دون أن تعطيني الحل الكامل.',
-      next_step: 'انتقل معي إلى الخطوة الصغيرة التالية فقط، ولا تكشف الحل النهائي بعد.',
-      hint: 'أعطني تلميحًا قصيرًا جدًا يساعدني على التفكير في الخطوة الحالية دون إعطائي الإجابة.',
-      rephrase: 'اشرح أكثر: وضّح لي نفس الفكرة أو القاعدة بطريقة وأسلوب مختلف وأبسط مع مثال من الحياة اليومية أو مقارنة واضحة.',
-      similar_exercise: 'أعطني مثالًا آخر من الحياة اليومية أو تمرينًا تطبيقيًا واحدًا قصيرًا مشابهًا لأتدرب عليه.',
+          ? 'اشرح لي هذا الدرس أو المفهوم شرحًا مبسطًا مناسبًا للسنة الرابعة ابتدائي مع توضيح القاعدة وأمثلة تطبيقية واضحة من المصدر المرفق فقط.'
+          : 'اقرأ التمرين المحدد من كراس النشاطات بدقة، ثم التزم بالخطوات الأربع: (1) حدّد الدرس والقاعدة المرتبطة بالتمرين، (2) ارجع إلى كتاب الدروس لشرح القاعدة بإيجاز (أو صرّح بأمانة إن لم يكن الكتاب أو الصفحة متاحة)، (3) حلّ جميع أسئلة التمرين كاملةً بنفس ترتيبها في الصفحة دون اختراع أسئلة غير موجودة، (4) اشرح سبب كل إجابة بطريقة تعليمية مبسطة.',
+      next_step: 'تابع معي الخطوة التالية أو السؤال التالي من نفس التمرين بوضوح وشرح مبسط.',
+      hint: 'أعطني تلميحًا قصيرًا يساعدني على فهم القاعدة أو طريقة حل هذا السؤال من الدرس المرتبط.',
+      rephrase: 'اشرح أكثر: وضّح لي القاعدة أو سبب الإجابة بطريقة وأسلوب مختلف وأبسط مع مثال واضح.',
+      similar_exercise: 'أعطني مثالًا تطبيقيًا واحدًا قصيرًا مشابهًا على نفس القاعدة لأتدرب عليه.',
     };
 
     const currentTurnText =
@@ -1505,9 +1924,9 @@ app.post('/api/tutor', async (req: Request, res: Response) => {
     }
 
     const ai = getGeminiClient();
-    const response = await withRetry(() =>
+    const response = await generateWithModelFallback((model) =>
       ai.models.generateContent({
-        model: MODEL_NAME,
+        model,
         contents,
         config: {
           systemInstruction,
@@ -1573,8 +1992,7 @@ app.post('/api/tutor', async (req: Request, res: Response) => {
     res.json({ reply, comprehensionStatus });
   } catch (error) {
     console.error('Error in /api/tutor:', error);
-    const mapped = mapGeminiError(error);
-    res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+    sendMappedError(res, error);
   }
 });
 
@@ -1606,8 +2024,18 @@ async function startServer() {
     app.use(['/assets', '/src/assets', '/books'], (_req: Request, res: Response) => {
       res.status(404).end();
     });
+    const indexHtmlPath = path.join(distPath, 'index.html');
     app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (!fs.existsSync(indexHtmlPath)) {
+        res.status(503).send('التطبيق قيد البناء حاليًا. يرجى المحاولة بعد قليل.');
+        return;
+      }
+      res.sendFile(indexHtmlPath, (err) => {
+        if (err && !res.headersSent) {
+          console.error('Error serving index.html:', err);
+          res.status(500).send('تعذر تحميل واجهة التطبيق.');
+        }
+      });
     });
   }
 
@@ -1616,4 +2044,11 @@ async function startServer() {
   });
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

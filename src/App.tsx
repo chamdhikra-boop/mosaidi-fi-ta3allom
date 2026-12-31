@@ -34,6 +34,7 @@ import {
   FRENCH_SUBJECT,
   InputSourceMode,
   LearningMode,
+  LivreReferencePayload,
   StoredBook,
   TutorActionType,
 } from './types';
@@ -46,6 +47,7 @@ import { compressImageFile } from './utils/imageUtils';
 import {
   captureBookPageSnapshot,
   fallbackStructureFromInspection,
+  findLivreReferenceForExercise,
   inspectBookForLessons,
   linkLessonsToUnits,
 } from './utils/pdfLessons';
@@ -70,7 +72,7 @@ import FRIENDS_BANNER_URL from './assets/images/kids_animal_friends_banner_17966
 import FOX_PENGUIN_IMAGE_URL from './assets/images/fox_penguin_study_1796632157500.jpg';
 import BEAR_KITTY_IMAGE_URL from './assets/images/bear_kitty_fruits_1796632157516.jpg';
 
-const CLIENT_REQUEST_TIMEOUT_MS = 35_000;
+const CLIENT_REQUEST_TIMEOUT_MS = 90_000;
 
 function resolveBookWorkflowType(
   book: Pick<StoredBook, 'bookType' | 'name'> | null | undefined,
@@ -166,9 +168,15 @@ export default function App() {
   const imageFileInputRef = useRef<HTMLInputElement>(null);
   const chatSectionRef = useRef<HTMLDivElement>(null);
   const lessonListRef = useRef<HTMLDivElement>(null);
+  const isAnalyzeInFlightRef = useRef<boolean>(false);
+  const isTutorInFlightRef = useRef<boolean>(false);
+  const isExtractInFlightRef = useRef<boolean>(false);
+  const autoExtractedBookIdsRef = useRef<Set<string>>(new Set());
 
   const selectedBook = books.find((b) => b.id === selectedBookId) || null;
   const selectedBookType: BookType = resolveBookWorkflowType(selectedBook);
+  const livreReferenceBook: StoredBook | null =
+    books.find((b) => resolveBookWorkflowType(b) === 'livre') || null;
   const units: ExtractedUnit[] =
     selectedBookType === 'livre' ? selectedBook?.units || [] : [];
   const allLessons: ExtractedLesson[] =
@@ -220,7 +228,10 @@ export default function App() {
         activeBook.units === undefined
       ) {
         resetWorkingSessionForBook(activeBook);
-        handleExtractLessons(activeBook);
+        if (!autoExtractedBookIdsRef.current.has(activeBook.id)) {
+          autoExtractedBookIdsRef.current.add(activeBook.id);
+          handleExtractLessons(activeBook);
+        }
       } else if (!preferBookId && activeBook) {
         resetWorkingSessionForBook(activeBook);
       }
@@ -285,7 +296,13 @@ export default function App() {
     setSelectedBookId(nextId);
     const found = books.find((b) => b.id === nextId) || null;
     resetWorkingSessionForBook(found);
-    if (found && resolveBookWorkflowType(found) === 'livre' && found.units === undefined) {
+    if (
+      found &&
+      resolveBookWorkflowType(found) === 'livre' &&
+      found.units === undefined &&
+      !autoExtractedBookIdsRef.current.has(found.id)
+    ) {
+      autoExtractedBookIdsRef.current.add(found.id);
       handleExtractLessons(found);
     }
   };
@@ -316,7 +333,9 @@ export default function App() {
   const handleExtractLessons = async (targetBook?: StoredBook) => {
     const book = targetBook || selectedBook;
     if (!book || resolveBookWorkflowType(book) !== 'livre') return;
+    if (isExtractInFlightRef.current) return;
 
+    isExtractInFlightRef.current = true;
     setIsExtractingLessons(true);
     setLessonExtractError('');
     setLessonExtractMsg('');
@@ -417,6 +436,7 @@ export default function App() {
         err instanceof Error ? err.message : 'حدث خطأ أثناء استخراج الوحدات وعناوين الدروس.',
       );
     } finally {
+      isExtractInFlightRef.current = false;
       setIsExtractingLessons(false);
     }
   };
@@ -595,6 +615,7 @@ export default function App() {
   };
 
   const handleAnalyze = async () => {
+    if (isAnalyzeInFlightRef.current) return;
     setAnalyzeError('');
     setUnreadableReason('');
     setActivities([]);
@@ -621,6 +642,7 @@ export default function App() {
       }
     }
 
+    isAnalyzeInFlightRef.current = true;
     setIsAnalyzing(true);
     try {
       let imagePayload: { base64: string; mimeType: 'image/jpeg' } | null = null;
@@ -693,6 +715,7 @@ export default function App() {
         setAnalyzeError(err instanceof Error ? err.message : 'حدث خطأ أثناء تحليل الصفحة.');
       }
     } finally {
+      isAnalyzeInFlightRef.current = false;
       setIsAnalyzing(false);
     }
   };
@@ -708,6 +731,8 @@ export default function App() {
     overrideImage?: { base64: string; mimeType: 'image/jpeg' } | null;
     overrideText?: string;
   }) => {
+    if (isTutorInFlightRef.current) return;
+    isTutorInFlightRef.current = true;
     setIsTutorLoading(true);
     setTutorError('');
 
@@ -743,6 +768,29 @@ export default function App() {
         setActiveImageSnapshot(imagePayload);
       } else if (sourceMode === 'text') {
         textPayload = pastedText.trim();
+      }
+
+      let livreReference: LivreReferencePayload | undefined;
+      const shouldLookupLivre =
+        params.mode === 'step_by_step' &&
+        (sourceMode !== 'book' || selectedBookType === 'cahier');
+      if (shouldLookupLivre) {
+        const querySource = [
+          params.activity?.title || '',
+          params.activity?.firstLine || '',
+          textPayload || '',
+          params.userMessage || '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        livreReference = await findLivreReferenceForExercise(
+          livreReferenceBook,
+          querySource,
+        ).catch(() => ({
+          livreAvailable: Boolean(livreReferenceBook),
+          livreBookName: livreReferenceBook?.name,
+          referenceFound: false,
+        }));
       }
 
       const response = await fetchWithTimeout('/api/tutor', {
@@ -784,6 +832,7 @@ export default function App() {
           imageBase64: sourceMode !== 'text' ? imagePayload?.base64 : undefined,
           imageMimeType: sourceMode !== 'text' ? imagePayload?.mimeType : undefined,
           textContent: textPayload || undefined,
+          livreReference,
         }),
       });
 
@@ -813,6 +862,7 @@ export default function App() {
         setTutorError(err instanceof Error ? err.message : 'حدث خطأ أثناء التواصل مع المعلّم.');
       }
     } finally {
+      isTutorInFlightRef.current = false;
       setIsTutorLoading(false);
     }
   };
@@ -820,6 +870,7 @@ export default function App() {
   // Start teaching a lesson/unit from Livre (كتاب الدروس)
   const handleStartLivreLesson = async () => {
     if (!selectedBook || selectedBookType !== 'livre') return;
+    if (isTutorInFlightRef.current) return;
 
     const effectiveLesson: ExtractedLesson = selectedLesson || {
       id: selectedUnit ? `unit-lesson-${selectedUnit.id}` : 'lesson-page',
@@ -869,6 +920,7 @@ export default function App() {
 
   // Start step-by-step activity solving from Cahier d'activités (كتاب النشاطات) or Text/Photo
   const handleStartActivity = async (mode: LearningMode) => {
+    if (isTutorInFlightRef.current) return;
     const targetActivity = selectedActivity || wholePageOption;
     if (!selectedActivity) {
       setSelectedActivity(wholePageOption);
@@ -879,8 +931,8 @@ export default function App() {
 
     const introText =
       mode === 'explain'
-        ? `أريد شرح النشاط: ${targetActivity.isWholePage ? 'كل الصفحة' : `${targetActivity.type} ${targetActivity.number} - ${targetActivity.title}`}`
-        : `أريد حل النشاط خطوة بخطوة: ${targetActivity.isWholePage ? 'كل الصفحة' : `${targetActivity.type} ${targetActivity.number} - ${targetActivity.title}`}`;
+        ? `أريد شرح الدرس: ${targetActivity.isWholePage ? 'كل الصفحة' : `${targetActivity.type} ${targetActivity.number} - ${targetActivity.title}`}`
+        : `أريد حل التمرين كاملًا مع الشرح والربط بكتاب الدروس: ${targetActivity.isWholePage ? 'كل الصفحة' : `${targetActivity.type} ${targetActivity.number} - ${targetActivity.title}`}`;
 
     const initialUserMsg: ChatMessage = {
       id: `u_${Date.now()}`,
@@ -902,6 +954,7 @@ export default function App() {
   };
 
   const handleSendMessage = async (text: string) => {
+    if (isTutorInFlightRef.current) return;
     if (sourceMode === 'book' && !selectedBook) {
       setTutorError('يرجى تحميل كتاب واختياره أولاً لكي أتمكن من مساعدتك.');
       return;
@@ -952,6 +1005,7 @@ export default function App() {
   const handleQuickAction = async (
     action: Exclude<TutorActionType, 'start' | 'message'>,
   ) => {
+    if (isTutorInFlightRef.current) return;
     if (sourceMode === 'book' && !selectedBook) {
       setTutorError('يرجى تحميل كتاب واختياره أولاً.');
       return;
@@ -1006,6 +1060,7 @@ export default function App() {
   };
 
   const handleSwitchModeInChat = async (newMode: LearningMode) => {
+    if (isTutorInFlightRef.current) return;
     if (newMode === learningMode) return;
     setLearningMode(newMode);
 
@@ -1752,8 +1807,17 @@ export default function App() {
                       onClick={handleStartLivreLesson}
                       className="btn-press flex min-h-[52px] items-center justify-center gap-2 rounded-2xl bg-gradient-to-l from-emerald-500 to-emerald-600 px-6 py-3 text-base font-extrabold text-white shadow-sm hover:from-emerald-600 hover:to-emerald-700 disabled:opacity-60 whitespace-nowrap"
                     >
-                      <PlayCircle className="h-5 w-5" />
-                      <span>شرح الدرس</span>
+                      {isTutorLoading ? (
+                        <>
+                          <Loader2 className="h-5 w-5 animate-spin" />
+                          <span>جارٍ تحضير الشرح...</span>
+                        </>
+                      ) : (
+                        <>
+                          <PlayCircle className="h-5 w-5" />
+                          <span>شرح الدرس</span>
+                        </>
+                      )}
                     </button>
                   </div>
                 </div>
@@ -1917,8 +1981,17 @@ export default function App() {
                       onClick={() => handleStartActivity('step_by_step')}
                       className="btn-press flex min-h-[52px] items-center justify-center gap-2 rounded-2xl bg-gradient-to-l from-emerald-500 to-emerald-600 px-6 py-3 text-base font-extrabold text-white shadow-sm hover:from-emerald-600 hover:to-emerald-700 disabled:opacity-60 whitespace-nowrap"
                     >
-                      <PlayCircle className="h-5 w-5" />
-                      <span>حل النشاط</span>
+                      {isTutorLoading ? (
+                        <>
+                          <Loader2 className="h-5 w-5 animate-spin" />
+                          <span>جارٍ حل النشاط...</span>
+                        </>
+                      ) : (
+                        <>
+                          <PlayCircle className="h-5 w-5" />
+                          <span>حل النشاط</span>
+                        </>
+                      )}
                     </button>
                   )}
                 </div>
@@ -2097,17 +2170,33 @@ export default function App() {
                 <div className="flex flex-wrap gap-2.5">
                   <button
                     type="button"
+                    disabled={isTutorLoading}
                     onClick={() => handleStartActivity('explain')}
-                    className="btn-press min-h-[48px] rounded-2xl border-2 border-sky-500 bg-sky-50 px-5 py-2.5 text-sm font-extrabold text-sky-900 hover:bg-sky-100"
+                    className="btn-press flex min-h-[48px] items-center justify-center gap-2 rounded-2xl border-2 border-sky-500 bg-sky-50 px-5 py-2.5 text-sm font-extrabold text-sky-900 hover:bg-sky-100 disabled:opacity-60"
                   >
-                    شرح الدرس
+                    {isTutorLoading && learningMode === 'explain' ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>جارٍ التحضير...</span>
+                      </>
+                    ) : (
+                      <span>شرح الدرس</span>
+                    )}
                   </button>
                   <button
                     type="button"
+                    disabled={isTutorLoading}
                     onClick={() => handleStartActivity('step_by_step')}
-                    className="btn-press min-h-[48px] rounded-2xl bg-gradient-to-l from-emerald-500 to-emerald-600 px-5 py-2.5 text-sm font-extrabold text-white shadow-xs hover:from-emerald-600 hover:to-emerald-700"
+                    className="btn-press flex min-h-[48px] items-center justify-center gap-2 rounded-2xl bg-gradient-to-l from-emerald-500 to-emerald-600 px-5 py-2.5 text-sm font-extrabold text-white shadow-xs hover:from-emerald-600 hover:to-emerald-700 disabled:opacity-60"
                   >
-                    حل النشاط
+                    {isTutorLoading && learningMode === 'step_by_step' ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>جارٍ الحل...</span>
+                      </>
+                    ) : (
+                      <span>حل النشاط</span>
+                    )}
                   </button>
                 </div>
               </div>
@@ -2235,10 +2324,18 @@ export default function App() {
                 </div>
                 <button
                   type="button"
+                  disabled={isTutorLoading}
                   onClick={() => handleStartActivity('step_by_step')}
-                  className="btn-press min-h-[48px] rounded-2xl bg-gradient-to-l from-emerald-500 to-emerald-600 px-5 py-2.5 text-sm font-extrabold text-white shadow-xs hover:from-emerald-600 hover:to-emerald-700"
+                  className="btn-press flex min-h-[48px] items-center justify-center gap-2 rounded-2xl bg-gradient-to-l from-emerald-500 to-emerald-600 px-5 py-2.5 text-sm font-extrabold text-white shadow-xs hover:from-emerald-600 hover:to-emerald-700 disabled:opacity-60"
                 >
-                  حل النشاط
+                  {isTutorLoading ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>جارٍ الحل...</span>
+                    </>
+                  ) : (
+                    <span>حل النشاط</span>
+                  )}
                 </button>
               </div>
             )}
